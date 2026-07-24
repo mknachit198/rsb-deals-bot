@@ -1,0 +1,31 @@
+name: Scan quotidien RSB
+
+on:
+  schedule:
+    - cron: "0 6 * * *"    # tous les jours à 6h UTC (7h au Maroc en été)
+  workflow_dispatch:        # bouton "Run workflow" pour lancer à la main
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Installer les dépendances
+        run: pip install -r requirements.txt
+
+      - name: Lancer le scan
+        run: python detecteur_deals.py
+        env:
+          TP_TOKEN: ${{ secrets.TP_TOKEN }}
+          IGNAV_API_KEY: ${{ secrets.IGNAV_API_KEY }}
+          WP_USER: ${{ secrets.WP_USER }}
+          WP_APP_PASSWORD: ${{ secrets.WP_APP_PASSWORD }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
