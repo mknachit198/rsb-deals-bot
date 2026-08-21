@@ -203,6 +203,23 @@ AEROPORT_PAYS.update({
 
 # Noms de compagnies en français (l'API peut renvoyer des noms localisés,
 # parfois en arabe selon le marché — on privilégie le code IATA)
+# Ville canonique par aéroport : évite "Paris Orly" / "Paris CDG" en double.
+# Le nom d'aéroport reste affiché via le code IATA sur la carte.
+VILLE_CANONIQUE = {
+    "ORY": "Paris", "CDG": "Paris",
+    "MXP": "Milan", "BGY": "Milan",
+    "IST": "Istanbul", "SAW": "Istanbul",
+    "LHR": "Londres", "LGW": "Londres",
+    "FCO": "Rome",
+    "JFK": "New York",
+}
+
+
+def ville_affichee(code_iata: str, ville_par_defaut: str) -> str:
+    """Retourne la ville canonique (regroupée) pour l'affichage et les pages."""
+    return VILLE_CANONIQUE.get(code_iata, ville_par_defaut)
+
+
 COMPAGNIES = {
     "AT": "Royal Air Maroc", "3O": "Air Arabia Maroc", "G9": "Air Arabia",
     "FR": "Ryanair", "RK": "Ryanair UK", "U2": "easyJet", "EJU": "easyJet",
@@ -674,7 +691,8 @@ def publier_deal(c: dict, confirme: dict | None):
 
     fleche = "⇄" if ALLER_RETOUR else "→"
     suffixe_ar = " A/R" if ALLER_RETOUR else ""
-    titre = (f"{d_ville} {fleche} {c['ville_dest']} dès {prix} MAD{suffixe_ar} "
+    ville_pub = ville_affichee(c["code_dest"], c["ville_dest"])
+    titre = (f"{d_ville} {fleche} {ville_pub} dès {prix} MAD{suffixe_ar} "
              f"(-{reduction}%, {escale_txt})")
     exemples = ", ".join(date_fr(j) for j in jours_tries[:6])
     if len(jours_tries) > 6:
@@ -746,14 +764,15 @@ def publier_deal(c: dict, confirme: dict | None):
         headers=entetes_wp(),
         json={
             "title": titre,
-            "slug": slug_propre(f"{d_ville} {c['ville_dest']} {prix} mad"),
+            "slug": slug_propre(f"{d_ville} {ville_pub} {prix} mad"),
             "content": contenu,
             "status": "publish",
             "meta": {
                 "tmd_depart": c["depart"],
                 "tmd_depart_ville": d_ville,
                 "tmd_arrivee": c["code_dest"],
-                "tmd_arrivee_ville": c["ville_dest"],
+                "tmd_arrivee_ville": ville_affichee(c["code_dest"], c["ville_dest"]),
+                "tmd_arrivee_aeroport": c["ville_dest"],
                 "tmd_prix": prix,
                 "tmd_prix_normal": c["prix_normal"],
                 "tmd_compagnie": compagnie,
