@@ -65,6 +65,11 @@ WP_USER = os.environ.get("WP_USER", WP_USER)
 WP_APP_PASSWORD = os.environ.get("WP_APP_PASSWORD", WP_APP_PASSWORD)
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", PEXELS_API_KEY)
 
+# ---------- BLOG AUTO ----------
+ARTICLE_HEBDO = True      # génère un brouillon d'article une fois par semaine
+JOUR_ARTICLE = 0          # 0 = lundi, 6 = dimanche
+ENREGISTRER_HISTORIQUE = True   # collecte les prix pour les statistiques
+
 SEUIL_REDUCTION = 0.40                   # deal si prix <= 60 % du prix normal
 MOIS_A_SCANNER = 3                       # mois courant + 2 suivants
 PAUSE_ENTRE_REQUETES = 0.25              # politesse envers l'API gratuite
@@ -619,6 +624,22 @@ def date_fr(iso: str) -> str:
     return f"{d.day} {mois[d.month - 1]}"
 
 
+def enregistrer_historique(depart, arrivee, prix):
+    """Envoie le prix observé à WordPress pour construire les statistiques."""
+    if not ENREGISTRER_HISTORIQUE:
+        return
+    route = f"{depart}-{arrivee}-{'AR' if ALLER_RETOUR else 'AS'}"
+    try:
+        requests.post(
+            f"{WP_URL}/wp-json/rsb/v1/historique",
+            headers=entetes_wp(),
+            json={"route": route, "prix": prix},
+            timeout=20,
+        )
+    except requests.RequestException:
+        pass
+
+
 def publier_deal(c: dict, confirme: dict | None):
     """Publie un deal : plage de dates du cache + détails confirmés Ignav."""
     d_ville = VILLES_DEPART.get(c["depart"], c["depart"])
@@ -648,6 +669,8 @@ def publier_deal(c: dict, confirme: dict | None):
         # nouveau prix nettement meilleur : on met à jour le deal existant
         # (les votes 🔥 accumulés sont conservés)
         id_a_mettre_a_jour = existant["id"]
+
+    enregistrer_historique(c["depart"], c["code_dest"], prix)
 
     fleche = "⇄" if ALLER_RETOUR else "→"
     suffixe_ar = " A/R" if ALLER_RETOUR else ""
@@ -766,6 +789,110 @@ def publier_deal(c: dict, confirme: dict | None):
 
 
 # ==========================================================
+# BLOG — BROUILLON D'ARTICLE HEBDOMADAIRE
+# ==========================================================
+def generer_article_hebdo():
+    """Crée un brouillon d'article récapitulant les meilleurs deals
+    publiés cette semaine. Basé uniquement sur des données réelles.
+    L'article reste en brouillon : vous le relisez avant publication."""
+    if not ARTICLE_HEBDO or dt.date.today().weekday() != JOUR_ARTICLE:
+        return
+
+    # récupérer les deals publiés ces 7 derniers jours
+    depuis = (dt.datetime.utcnow() - dt.timedelta(days=7)).isoformat()
+    try:
+        r = requests.get(
+            f"{WP_URL}/wp-json/wp/v2/tmd_deal",
+            headers=entetes_wp(),
+            params={"per_page": 50, "status": "publish", "after": depuis,
+                    "_fields": "id,title,link,meta"},
+            timeout=30,
+        )
+        if r.status_code != 200:
+            return
+        deals = r.json()
+    except requests.RequestException:
+        return
+
+    if len(deals) < 3:
+        print("  ℹ pas assez de deals cette semaine pour un article")
+        return
+
+    # trier par réduction décroissante
+    def reduction(d):
+        m = d.get("meta", {}) or {}
+        p, n_ = float(m.get("tmd_prix") or 0), float(m.get("tmd_prix_normal") or 0)
+        return (1 - p / n_) if p and n_ else 0
+
+    deals.sort(key=reduction, reverse=True)
+    top = deals[:8]
+
+    aujourd_hui = dt.date.today()
+    titre = (f"Les meilleurs bons plans vols de la semaine "
+             f"({date_fr((aujourd_hui - dt.timedelta(days=7)).isoformat())} – "
+             f"{date_fr(aujourd_hui.isoformat())})")
+
+    lignes = []
+    for d in top:
+        m = d.get("meta", {}) or {}
+        dv = m.get("tmd_depart_ville", "")
+        av = m.get("tmd_arrivee_ville", "")
+        prix = int(float(m.get("tmd_prix") or 0))
+        normal = int(float(m.get("tmd_prix_normal") or 0))
+        red = round(reduction(d) * 100)
+        esc = m.get("tmd_nb_escales")
+        vol = "direct" if str(esc) == "0" else "avec escale"
+        if not (dv and av and prix):
+            continue
+        lignes.append(
+            f'<li><strong><a href="{d.get("link", "#")}">{dv} → {av}</a></strong> : '
+            f'à partir de <strong>{prix} MAD</strong>'
+            + (f" au lieu de ~{normal} MAD (-{red}%)" if normal else "")
+            + f", vol {vol}.</li>"
+        )
+
+    if len(lignes) < 3:
+        return
+
+    contenu = (
+        f"<p>Chaque jour, nous surveillons les prix des vols au départ des "
+        f"aéroports marocains. Voici les meilleures baisses repérées cette "
+        f"semaine, du plus gros rabais au plus petit.</p>"
+        f"<h2>Les bons plans de la semaine</h2>"
+        f"<ul>{''.join(lignes)}</ul>"
+        f"<p>Les prix indiqués sont ceux observés au moment de la détection et "
+        f"peuvent avoir changé depuis. Vérifiez toujours le tarif avant de "
+        f"réserver, et pensez aux conditions de visa pour votre destination.</p>"
+        f"<h2>Ne ratez plus les prochaines baisses</h2>"
+        f"<p>Les meilleures offres partent vite, souvent en quelques heures. "
+        f"Inscrivez-vous aux alertes pour être prévenu dès qu'un vol chute "
+        f"fortement au départ de votre ville.</p>"
+    )
+
+    try:
+        rep = requests.post(
+            f"{WP_URL}/wp-json/wp/v2/posts",
+            headers=entetes_wp(),
+            json={
+                "title": titre,
+                "slug": slug_propre(f"bons-plans-vols-semaine-{aujourd_hui.isoformat()}"),
+                "content": contenu,
+                "excerpt": "Les meilleures baisses de prix repérées cette semaine "
+                           "sur les vols au départ du Maroc.",
+                "status": "draft",   # brouillon : à relire avant publication
+                "meta": {"rsb_cover_kw": "avion voyage promotion"},
+            },
+            timeout=30,
+        )
+        if rep.status_code in (200, 201):
+            print(f"  📝 brouillon d'article créé : {titre}")
+        else:
+            print(f"  ⚠ échec création article ({rep.status_code})")
+    except requests.RequestException as e:
+        print(f"  ⚠ erreur article hebdo : {e}")
+
+
+# ==========================================================
 # PROGRAMME PRINCIPAL
 # ==========================================================
 def main():
@@ -820,6 +947,10 @@ def main():
             publier_deal(c, confirme)
         else:
             print("  💡 deal détecté (publication WP désactivée)")
+
+    if ARTICLE_HEBDO:
+        print("\n— Blog : génération du récapitulatif hebdomadaire…")
+        generer_article_hebdo()
 
     print(f"\nScan terminé — Travelpayouts : {compteur_tp} req (gratuit) · "
           f"Ignav : {compteur_ignav} confirmations + {compteur_liens} liens.")
