@@ -65,6 +65,19 @@ WP_USER = os.environ.get("WP_USER", WP_USER)
 WP_APP_PASSWORD = os.environ.get("WP_APP_PASSWORD", WP_APP_PASSWORD)
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", PEXELS_API_KEY)
 
+# ---------- DIFFUSION TELEGRAM ----------
+# Canal alimenté automatiquement à chaque nouveau deal publié.
+# 1. Créez un bot avec @BotFather sur Telegram -> vous obtenez un token
+# 2. Créez votre canal, ajoutez le bot comme administrateur
+# 3. TELEGRAM_CHAT_ID = "@nom_du_canal" (canal public) ou l'identifiant
+#    numérique du canal (canal privé)
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+TELEGRAM_ACTIF = True          # False pour désactiver la diffusion
+
+# Affiche aussi chaque deal en texte prêt à copier-coller (WhatsApp, etc.)
+TEXTE_A_PARTAGER = True
+
 # ---------- BLOG AUTO ----------
 ARTICLE_HEBDO = True      # génère un brouillon d'article une fois par semaine
 JOUR_ARTICLE = 0          # 0 = lundi, 6 = dimanche
@@ -657,6 +670,116 @@ def enregistrer_historique(depart, arrivee, prix):
         pass
 
 
+def message_deal(d_ville, ville_dest, depart, code_dest, prix, prix_normal,
+                 reduction, escale_txt, compagnie, date_vol, date_retour,
+                 nb_dates, visa, alerte, lien) -> str:
+    """Message court et lisible, réutilisé pour Telegram et le copier-coller."""
+    fleche = "⇄" if ALLER_RETOUR else "→"
+    suffixe = " A/R" if ALLER_RETOUR else ""
+    lignes = [
+        f"✈️ <b>{d_ville} {fleche} {ville_dest}</b>",
+        "",
+        f"💰 <b>{prix} MAD{suffixe}</b> au lieu de ~{prix_normal} MAD "
+        f"(<b>-{reduction}%</b>)",
+        f"🛫 {escale_txt} · {compagnie}",
+    ]
+    if date_vol:
+        ligne_dates = f"📅 Départ {date_fr(date_vol)}"
+        if date_retour:
+            ligne_dates += f", retour {date_fr(date_retour)}"
+        if nb_dates > 1:
+            ligne_dates += f" · {nb_dates} dates disponibles"
+        lignes.append(ligne_dates)
+    if visa:
+        lignes.append(f"🛂 {visa}")
+    if alerte:
+        lignes.append(f"⚠️ {alerte}")
+    lignes += [
+        "",
+        f"👉 <a href=\"{lien}\">Voir le deal</a>",
+        "",
+        "<i>Prix constaté au moment de la détection, à vérifier avant "
+        "réservation. Infos visa indicatives.</i>",
+    ]
+    return "\n".join(lignes)
+
+
+def envoyer_telegram(texte: str, photo: str = "", lien: str = "") -> bool:
+    """Publie le deal sur le canal Telegram. Retourne True si envoyé."""
+    if not (TELEGRAM_ACTIF and TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
+        return False
+
+    base = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+    clavier = None
+    if lien:
+        clavier = {"inline_keyboard": [[{"text": "🔗 Voir le deal", "url": lien}]]}
+
+    try:
+        if photo:
+            # légende limitée à 1024 caractères côté Telegram
+            r = requests.post(
+                f"{base}/sendPhoto",
+                json={
+                    "chat_id": TELEGRAM_CHAT_ID,
+                    "photo": photo,
+                    "caption": texte[:1024],
+                    "parse_mode": "HTML",
+                    **({"reply_markup": clavier} if clavier else {}),
+                },
+                timeout=30,
+            )
+            if r.status_code == 200:
+                return True
+            # si la photo est refusée (URL invalide), on retombe sur le texte
+        r = requests.post(
+            f"{base}/sendMessage",
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": texte[:4000],
+                "parse_mode": "HTML",
+                "disable_web_page_preview": False,
+                **({"reply_markup": clavier} if clavier else {}),
+            },
+            timeout=30,
+        )
+        if r.status_code == 200:
+            return True
+        print(f"  ⚠ Telegram {r.status_code} : {r.text[:150]}")
+    except requests.RequestException as e:
+        print(f"  ⚠ Telegram injoignable : {e}")
+    return False
+
+
+def texte_partage(texte_html: str) -> str:
+    """Version sans balises, prête à coller dans WhatsApp."""
+    import re as _re
+    t = _re.sub(r"<a href=\"([^\"]+)\">([^<]+)</a>", r"\2 : \1", texte_html)
+    t = _re.sub(r"</?b>|</?i>", "", t)
+    return t
+
+
+def diffuser_deal(c, confirme, prix, reduction, escale_txt, compagnie,
+                  date_retour, nb_dates, lien, photo_url):
+    """Diffuse le deal sur Telegram et prépare le texte pour WhatsApp."""
+    d_ville = VILLES_DEPART.get(c["depart"], c["depart"])
+    ville_pub = ville_affichee(c["code_dest"], c["ville_dest"])
+    texte = message_deal(
+        d_ville, ville_pub, c["depart"], c["code_dest"], prix,
+        c["prix_normal"], reduction, escale_txt, compagnie,
+        c["meilleur_jour"], date_retour, nb_dates,
+        categorie_visa(c["code_dest"]),
+        (confirme.get("avertissement") or "") if confirme else "",
+        lien,
+    )
+    if envoyer_telegram(texte, photo_url, lien):
+        print("     📣 diffusé sur Telegram")
+    if TEXTE_A_PARTAGER:
+        print("     ---- à copier (WhatsApp) ----")
+        for ligne in texte_partage(texte).split("\n"):
+            print("     " + ligne)
+        print("     -----------------------------")
+
+
 def publier_deal(c: dict, confirme: dict | None):
     """Publie un deal : plage de dates du cache + détails confirmés Ignav."""
     d_ville = VILLES_DEPART.get(c["depart"], c["depart"])
@@ -755,6 +878,7 @@ def publier_deal(c: dict, confirme: dict | None):
     liens = liens_reservation(confirme.get("ignav_id") if confirme else None,
                               c["depart"], c["code_dest"], c["meilleur_jour"])
     lien = liens[0]["url"]
+    photo_url = photo_destination(c["ville_dest"], c["pays"])
 
     url_publication = f"{WP_URL}/wp-json/wp/v2/tmd_deal"
     if id_a_mettre_a_jour:
@@ -779,7 +903,7 @@ def publier_deal(c: dict, confirme: dict | None):
                 "tmd_lien": lien,
                 "tmd_liens": json.dumps(liens, ensure_ascii=False),
                 "tmd_type": "AR" if ALLER_RETOUR else "AS",
-                "tmd_image": photo_destination(c["ville_dest"], c["pays"]),
+                "tmd_image": photo_url,
                 "tmd_visa": categorie_visa(c["code_dest"]),
                 "tmd_alerte": (confirme.get("avertissement") or "") if confirme else "",
                 "tmd_nb_escales": (confirme["nb_escales"] if confirme
@@ -801,8 +925,12 @@ def publier_deal(c: dict, confirme: dict | None):
                   "sur le site. Réinstallez le zip puis relancez.")
         elif id_a_mettre_a_jour:
             print(f"  ♻️ mis à jour (meilleur prix) : {titre}")
+            diffuser_deal(c, confirme, prix, reduction, escale_txt, compagnie,
+                          date_retour, len(jours_tries), lien, photo_url)
         else:
             print(f"  ✅ publié : {titre}")
+            diffuser_deal(c, confirme, prix, reduction, escale_txt, compagnie,
+                          date_retour, len(jours_tries), lien, photo_url)
     else:
         print(f"  ❌ échec ({r.status_code}) : {r.text[:200]}")
 
