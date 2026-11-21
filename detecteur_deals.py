@@ -1,5 +1,5 @@
 """
-Détecteur de deals de vols au départ du Maroc — v5.1 « CHASSEUR »
+Détecteur de deals de vols au départ du Maroc — v5.2 « CHASSEUR »
 ================================================================
 Le gain vient de la MÉTHODE DE RECHERCHE, pas des filtres.
 
@@ -119,6 +119,18 @@ TP_MARCHE = ""                 # "" = automatique (voir --diagnostic)
 REQUETES_PAR_SECONDE = 4
 TRAVAILLEURS = 6
 MAX_TP_REQUETES = 3000
+# Les allers simples se cherchent route par route (la recherche « n'importe
+# où » n'en renvoie qu'un par jour). Destinations : les moins chères trouvées
+# en aller-retour + cette liste de villes clés (codes ville).
+TOP_DESTS_PAR_DEPART = 12
+DESTS_CLES = ["IST", "PAR", "MAD", "BCN", "JED", "LON", "MIL", "BRU", "LIS",
+              "AMS", "ROM", "DXB", "CAI", "TUN", "DOH", "AGP"]
+MOIS_ALLERS_SIMPLES_PAR_SCAN = 2   # mois couverts par scan, à tour de rôle
+# L'escale fabriquée ne sert que vers les destinations hors d'Europe
+EUROPE_CC = {"AT", "BE", "BG", "CH", "CZ", "DE", "DK", "EE", "ES", "FI", "FR",
+             "GR", "HR", "HU", "IE", "IS", "IT", "LI", "LT", "LU", "LV", "MT",
+             "NL", "NO", "PL", "PT", "RO", "SE", "SI", "SK", "GB", "CY", "AL",
+             "BA", "ME", "MK", "RS"}
 
 # Google Flights via SerpApi : axes clés, interrogés à tour de rôle
 AXES_CLES = [
@@ -475,13 +487,16 @@ def ajouter_billet(info: dict, source: str, aller_retour: bool):
 
 
 def radar_requete(tache: tuple) -> int:
-    """Une requête « n'importe où ». tache = (sens, code, mois, aller_retour)
-    sens 'depuis' : code -> partout ; 'vers' : partout -> code."""
-    sens, code, mois, ar = tache
+    """Une requête au cache. tache = (origine, destination, mois, aller_retour)
+    origine ou destination peut être None (recherche « n'importe où »)."""
+    o, d, mois, ar = tache
     params = {"departure_at": mois, "one_way": "false" if ar else "true",
               "sorting": "price", "unique": "false", "limit": 1000,
               "direct": "false"}
-    params["origin" if sens == "depuis" else "destination"] = code
+    if o:
+        params["origin"] = o
+    if d:
+        params["destination"] = d
     data = tp_get("/aviasales/v3/prices_for_dates", params)
     if not isinstance(data, list):
         return 0
@@ -494,24 +509,70 @@ def radar_requete(tache: tuple) -> int:
     return n
 
 
-def radar_gratuit() -> int:
-    """Balaye départs marocains et hubs, dans les deux sens, sur 6 mois."""
-    taches = []
-    for mois in liste_mois(MOIS_A_SCANNER):
-        for x in DEPARTS_ACTIFS:
-            taches += [("depuis", x, mois, False), ("vers", x, mois, False),
-                       ("depuis", x, mois, True)]
-        # retours vers les aéroports marocains de région non actifs au départ
-        for region in REGIONS.values():
-            for y in region:
-                if y not in DEPARTS_ACTIFS:
-                    taches.append(("vers", y, mois, False))
-        if ESCALE_FABRIQUEE:
-            for h in HUBS:
-                taches += [("depuis", h, mois, False), ("vers", h, mois, False)]
+def _lancer(taches: list) -> int:
     with ThreadPoolExecutor(max_workers=TRAVAILLEURS) as pool:
-        total = sum(pool.map(radar_requete, taches))
-    print(f"  radar : {total} billets lus en {compteur_tp} requêtes gratuites")
+        return sum(pool.map(radar_requete, taches))
+
+
+def destinations_decouvertes() -> dict:
+    """{départ: [villes]} : les moins chères en aller-retour + villes clés."""
+    par_depart = {}
+    for (o, d), jours in RT.items():
+        v = ville_de(d)
+        if est_marocain(v):
+            continue
+        mini = min(b["prix"] for b in jours.values())
+        actuel = par_depart.setdefault(o, {}).get(v)
+        if actuel is None or mini < actuel:
+            par_depart[o][v] = mini
+    res = {}
+    for x in DEPARTS_ACTIFS:
+        tri = sorted(par_depart.get(x, {}), key=par_depart.get(x, {}).get)
+        res[x] = list(dict.fromkeys(tri[:TOP_DESTS_PAR_DEPART] + DESTS_CLES))
+    return res
+
+
+def radar_gratuit(etat: dict) -> int:
+    """1. Aller-retour « n'importe où » sur 6 mois : prix A/R + découverte
+       des destinations.
+    2. Allers simples route par route (aller, retours vers la région, hubs)
+       sur 2 mois par scan, à tour de rôle."""
+    mois_tous = liste_mois(MOIS_A_SCANNER)
+    total = _lancer([(x, None, m, True) for m in mois_tous for x in DEPARTS_ACTIFS])
+    print(f"  aller-retour « n'importe où » : {total} billets")
+
+    dests = destinations_decouvertes()
+    debut = etat.get("mois_curseur", 0) % MOIS_A_SCANNER
+    mois_ow = [mois_tous[(debut + i) % MOIS_A_SCANNER]
+               for i in range(min(MOIS_ALLERS_SIMPLES_PAR_SCAN, MOIS_A_SCANNER))]
+    etat["mois_curseur"] = (debut + len(mois_ow)) % MOIS_A_SCANNER
+
+    routes = set()
+    for x in DEPARTS_ACTIFS:
+        for v in dests[x]:
+            routes.add((x, v))                         # aller
+            for y in region_de(x):
+                routes.add((v, y))                     # retour (même région)
+    if ESCALE_FABRIQUEE:
+        lointaines = {v for lst in dests.values() for v in lst
+                      if pays_de(v) and pays_de(v) not in EUROPE_CC
+                      and v not in HUBS}
+        maroc = {y for r in REGIONS.values() for y in r}
+        for h in HUBS:
+            for x in DEPARTS_ACTIFS:
+                routes.add((x, h))
+            for y in maroc:
+                routes.add((h, y))
+            for v in lointaines:
+                routes.add((h, v))
+                routes.add((v, h))
+    taches = [(o, d, m, False) for m in mois_ow for (o, d) in sorted(routes)]
+    n = _lancer(taches)
+    total += n
+    print(f"  allers simples : {n} billets sur {len(routes)} routes "
+          f"({', '.join(mois_ow)}) — {compteur_tp} requêtes gratuites au total")
+    if compteur_tp >= MAX_TP_REQUETES:
+        print("  ⚠ plafond de requêtes gratuites atteint : scan partiel")
     return total
 
 
@@ -1574,7 +1635,7 @@ def diagnostic(etat):
     x = (args[0] if args else os.environ.get("DIAG_DEPART") or "CMN").upper()
     mois = liste_mois(1, 1)[0]
     print(f"Diagnostic radar « n'importe où » depuis {x}, mois {mois}\n")
-    print(f"{'marché':<8}{'allers':>8}{'retours':>9}{'A/R':>7}{'destinations':>14}")
+    print(f"{'marché':<8}{'allers':>8}{'retours':>9}{'A/R':>7}{'dest. A/R':>11}")
     exemples = []
     for marche in ["", "fr", "ma", "es", "ru"]:
         res = {}
@@ -1584,18 +1645,29 @@ def diagnostic(etat):
             params["origin" if sens == "depuis" else "destination"] = x
             data = tp_get("/aviasales/v3/prices_for_dates", params, marche)
             res[(sens, ar)] = data if isinstance(data, list) else []
-        dests = {e.get("destination") for e in res[("depuis", False)]}
+        dests = {e.get("destination") for e in res[("depuis", True)]
+                 if not est_marocain(e.get("destination") or "")}
         print(f"{(marche or 'auto'):<8}{len(res[('depuis', False)]):>8}"
               f"{len(res[('vers', False)]):>9}{len(res[('depuis', True)]):>7}"
-              f"{len(dests):>14}")
+              f"{len(dests):>11}")
         if not exemples:
-            exemples = sorted(res[("depuis", True)],
+            exemples = sorted([e for e in res[("depuis", True)]
+                               if not est_marocain(e.get("destination") or "")],
                               key=lambda e: e.get("price") or 1e9)[:5]
     if exemples:
         print("\nExemples d'allers-retours les moins chers :")
     for e in exemples:
         print(f"  {x} ⇄ {nom_ville(e.get('destination', ''))} : "
               f"{prix_mad(e.get('price'))} MAD, départ {str(e.get('departure_at'))[:10]}")
+    print("\nAllers simples route par route (ce que le robot utilise) :")
+    for o, d in ((x, "IST"), ("IST", x), (x, "PAR"), ("PAR", x), (x, "JED")):
+        data = tp_get("/aviasales/v3/prices_for_dates", {
+            "origin": o, "destination": d, "departure_at": mois,
+            "one_way": "true", "sorting": "price", "unique": "false", "limit": 1000})
+        data = data if isinstance(data, list) else []
+        mini = min((prix_mad(e.get("price")) or 10**9 for e in data), default=None)
+        print(f"  {o} → {d} : {len(data)} jours avec prix"
+              + (f", dès {mini} MAD" if data else ""))
     if IGNAV_API_KEY and "--ignav" in sys.argv + [os.environ.get("DIAG_IGNAV", "")]:
         print("\nIgnav (2 à 3 requêtes payantes) :")
         budget_scan[0] = 5
@@ -1664,7 +1736,7 @@ def main():
     print("=" * 62)
 
     print("\n— 1. Radar gratuit « n'importe où »")
-    nb = radar_gratuit()
+    nb = radar_gratuit(etat)
     print("\n— 2. Google Flights (axes clés)")
     google_flights(etat)
     print("\n— 3. Chasse en direct dans les angles morts")
