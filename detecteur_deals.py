@@ -1,5 +1,5 @@
 """
-Détecteur de deals de vols au départ du Maroc — v5.4 « CHASSEUR »
+Détecteur de deals de vols au départ du Maroc — v5.5 « CHASSEUR »
 ================================================================
 Le gain vient de la MÉTHODE DE RECHERCHE, pas des filtres.
 
@@ -42,6 +42,7 @@ import datetime as dt
 import json
 import math
 import os
+import random
 import re
 import statistics
 import sys
@@ -118,14 +119,19 @@ TP_DEVISE = "eur"
 TP_MARCHE = ""                 # "" = automatique (voir --diagnostic)
 REQUETES_PAR_SECONDE = 4
 TRAVAILLEURS = 6
-MAX_TP_REQUETES = 3000
+MAX_TP_REQUETES = 4000
+BUDGET_TEMPS_RADAR = 12 * 60   # secondes max pour le radar gratuit (le workflow
+                               # coupe à 20 min) : au-delà, la suite au scan suivant
+SAUTER_MOIS_EN_COURS_APRES = 20  # après le 20, le mois en cours est ignoré
+                                 # (dernière minute = rarement des deals)
 # Les allers simples se cherchent route par route (la recherche « n'importe
 # où » n'en renvoie qu'un par jour). Destinations : les moins chères trouvées
 # en aller-retour + cette liste de villes clés (codes ville).
-TOP_DESTS_PAR_DEPART = 12
+TOP_DESTS_PAR_DEPART = 20
 DESTS_CLES = ["IST", "PAR", "MAD", "BCN", "JED", "LON", "MIL", "BRU", "LIS",
-              "AMS", "ROM", "DXB", "CAI", "TUN", "DOH", "AGP"]
-MOIS_ALLERS_SIMPLES_PAR_SCAN = 2   # mois couverts par scan, à tour de rôle
+              "AMS", "ROM", "DXB", "CAI", "TUN", "DOH", "AGP", "MRS", "LYS",
+              "SVQ", "VLC", "BER", "FRA", "VCE", "NAP", "MED", "AUH"]
+MOIS_ALLERS_SIMPLES_PAR_SCAN = 3   # mois couverts par scan, à tour de rôle
 # L'escale fabriquée ne sert que vers les destinations hors d'Europe
 EUROPE_CC = {"AT", "BE", "BG", "CH", "CZ", "DE", "DK", "EE", "ES", "FI", "FR",
              "GR", "HR", "HU", "IE", "IS", "IT", "LI", "LT", "LU", "LV", "MT",
@@ -163,7 +169,7 @@ SEUIL_PRIX_FOU = 0.70          # « Prix fou » : 30 % sous la grille
 MIN_JOURS_HISTO = 7
 MIN_DATES_REF = 8
 JOURS_HISTO = 90
-MAX_DEALS_PAR_SCAN = 6
+MAX_DEALS_PAR_SCAN = 10
 FICHIER_ETAT = "data/etat.json"
 
 # ==========================================================
@@ -172,9 +178,9 @@ FICHIER_ETAT = "data/etat.json"
 BUDGET_IGNAV_MOIS = 5000       # 2 $ / 1 000 requêtes  => 10 $ / mois
 BUDGET_IGNAV_JOUR = 160
 SCANS_PAR_JOUR = 3             # doit correspondre au cron du workflow
-CHASSE_PAR_SCAN = 10           # requêtes réservées aux angles morts
+CHASSE_PAR_SCAN = 25           # requêtes réservées aux angles morts
 MARCHES_IGNAV = ["MA", "FR"]   # pays de vente comparés (le 1er = principal)
-DATES_A_VERIFIER = 2
+DATES_A_VERIFIER = 3
 ALERTE_BUDGET = 0.80           # alerte privée à 80 % du budget mensuel
 
 TAUX_VERS_MAD = {"MAD": 1.0, "EUR": 10.8, "USD": 10.0, "GBP": 12.6,
@@ -351,6 +357,7 @@ def sauver_etat(etat: dict):
 # TRAVELPAYOUTS (gratuit)
 # ==========================================================
 compteur_tp = 0
+_debut_radar = [None]
 _verrou = threading.Lock()
 _prochain_creneau = [0.0]
 
@@ -369,6 +376,8 @@ def tp_get(chemin: str, params: dict, marche=None):
     """Appel à l'API de données Travelpayouts. Retourne `data` ou None."""
     global compteur_tp
     if compteur_tp >= MAX_TP_REQUETES:
+        return None
+    if _debut_radar[0] and time.monotonic() - _debut_radar[0] > BUDGET_TEMPS_RADAR:
         return None
     params = dict(params, currency=TP_DEVISE, token=TP_TOKEN)
     marche = TP_MARCHE if marche is None else marche
@@ -412,6 +421,11 @@ def prix_mad(montant, devise="EUR") -> int | None:
     if v <= 0:
         return None
     return round(v * TAUX_VERS_MAD.get((devise or "EUR").upper(), 10.8))
+
+
+def decalage_mois() -> int:
+    """1 si le mois en cours doit être ignoré (fin de mois), sinon 0."""
+    return 1 if dt.date.today().day > SAUTER_MOIS_EN_COURS_APRES else 0
 
 
 def liste_mois(nb: int, decalage: int = 0) -> list:
@@ -544,7 +558,8 @@ def radar_gratuit(etat: dict) -> int:
        des destinations.
     2. Allers simples route par route (aller, retours vers la région, hubs)
        sur 2 mois par scan, à tour de rôle."""
-    mois_tous = liste_mois(MOIS_A_SCANNER)
+    _debut_radar[0] = time.monotonic()
+    mois_tous = liste_mois(MOIS_A_SCANNER, decalage_mois())
     total = _lancer([(x, None, m, True) for m in mois_tous for x in DEPARTS_ACTIFS])
     print(f"  aller-retour « n'importe où » : {total} billets")
 
@@ -574,12 +589,17 @@ def radar_gratuit(etat: dict) -> int:
                 routes.add((h, v))
                 routes.add((v, h))
     taches = [(o, d, m, False) for m in mois_ow for (o, d) in sorted(routes)]
+    # ordre mélangé : si le temps manque, ce qui saute est tiré au hasard
+    # (et pas toujours les mêmes routes ou le même mois)
+    random.shuffle(taches)
     n = _lancer(taches)
     total += n
     print(f"  allers simples : {n} billets sur {len(routes)} routes "
           f"({', '.join(mois_ow)}) — {compteur_tp} requêtes gratuites au total")
-    if compteur_tp >= MAX_TP_REQUETES:
-        print("  ⚠ plafond de requêtes gratuites atteint : scan partiel")
+    if compteur_tp >= MAX_TP_REQUETES or \
+            time.monotonic() - _debut_radar[0] > BUDGET_TEMPS_RADAR:
+        print("  ⚠ temps ou plafond du radar atteint : scan partiel, la suite au prochain")
+    _debut_radar[0] = None
     return total
 
 
@@ -607,6 +627,8 @@ def google_flights(etat: dict) -> int:
         return 0
     mois = dt.date.today().strftime("%Y-%m")
     debut = dt.date.today() + dt.timedelta(days=7)
+    if decalage_mois():
+        debut = max(debut, dt.date.fromisoformat(liste_mois(1, 1)[0] + "-01"))
     fin = debut + dt.timedelta(days=75)
     lus = 0
     for _ in range(n_axes):
