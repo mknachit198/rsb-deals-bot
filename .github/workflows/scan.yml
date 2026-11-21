@@ -1,14 +1,34 @@
-name: Scan quotidien RSB
+name: Scan RSB
 
 on:
   schedule:
-    - cron: "0 6 * * *"    # tous les jours à 6h UTC (7h au Maroc en été)
-  workflow_dispatch:        # bouton "Run workflow" pour lancer à la main
+    - cron: "0 6,12,18 * * *"   # 3 scans par jour (heures UTC) = SCANS_PAR_JOUR
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "scan = normal · simulation = ne publie et ne dépense rien · diagnostic = teste les API · audit = compare les sources"
+        type: choice
+        default: scan
+        options: [scan, simulation, diagnostic, audit]
+      diag_depart:
+        description: "Diagnostic : aéroport de départ"
+        default: CMN
+      diag_ignav:
+        description: "Diagnostic : tester aussi Ignav (2 à 3 requêtes payantes)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write                # pour enregistrer data/etat.json
+
+concurrency:
+  group: scan-rsb
+  cancel-in-progress: false
 
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - name: Récupérer le code
         uses: actions/checkout@v4
@@ -21,13 +41,47 @@ jobs:
       - name: Installer les dépendances
         run: pip install -r requirements.txt
 
-      - name: Lancer le scan
+      - name: Lancer le robot
+        if: ${{ inputs.mode != 'audit' }}
         run: python detecteur_deals.py
         env:
+          MODE: ${{ inputs.mode || 'scan' }}
+          DIAG_DEPART: ${{ inputs.diag_depart }}
+          DIAG_IGNAV: ${{ inputs.diag_ignav && '--ignav' || '' }}
           TP_TOKEN: ${{ secrets.TP_TOKEN }}
+          TP_MARKER: ${{ secrets.TP_MARKER }}
           IGNAV_API_KEY: ${{ secrets.IGNAV_API_KEY }}
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
           WP_USER: ${{ secrets.WP_USER }}
           WP_APP_PASSWORD: ${{ secrets.WP_APP_PASSWORD }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_ADMIN_CHAT_ID: ${{ secrets.TELEGRAM_ADMIN_CHAT_ID }}
+
+      - name: Audit des sources de prix
+        if: ${{ inputs.mode == 'audit' }}
+        run: python audit_sources.py
+        env:
+          TP_TOKEN: ${{ secrets.TP_TOKEN }}
+          IGNAV_API_KEY: ${{ secrets.IGNAV_API_KEY }}
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+
+      - name: Télécharger le résultat de l'audit
+        if: ${{ inputs.mode == 'audit' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-sources
+          path: audit_sources.csv
+
+      - name: Enregistrer l'historique des prix
+        if: ${{ always() && inputs.mode != 'audit' }}
+        run: |
+          if [ -f data/etat.json ]; then
+            git config user.name "rsb-bot"
+            git config user.email "rsb-bot@users.noreply.github.com"
+            git add data/etat.json
+            git diff --cached --quiet || git commit -m "Historique des prix"
+            git pull --rebase --autostash || true
+            git push || echo "push impossible (sera retenté au prochain scan)"
+          fi
