@@ -1,5 +1,5 @@
 """
-Détecteur de deals de vols au départ du Maroc — v5.2 « CHASSEUR »
+Détecteur de deals de vols au départ du Maroc — v5.4 « CHASSEUR »
 ================================================================
 Le gain vient de la MÉTHODE DE RECHERCHE, pas des filtres.
 
@@ -251,9 +251,16 @@ def pays_de(code: str) -> str:
     return e.get("country_code") or ""
 
 
+def _nettoyer_nom(nom: str) -> str:
+    """'Ville de Madrid' -> 'Madrid' (noms administratifs du référentiel)."""
+    nom = re.sub(r"^(Ville|Cité|Municipalité|Métropole|Commune)\s+(de\s+|d['’]\s*)",
+                 "", (nom or "").strip(), flags=re.I)
+    return nom[:1].upper() + nom[1:] if nom else nom
+
+
 def nom_ville(code: str) -> str:
     v = REF["villes"].get(ville_de(code)) or {}
-    return v.get("name") or VILLES_DEPART.get(code) or code
+    return _nettoyer_nom(v.get("name") or "") or VILLES_DEPART.get(code) or code
 
 
 def nom_pays(code_pays: str) -> str:
@@ -1350,18 +1357,19 @@ def decrire(c: dict, opt: dict) -> dict:
     else:
         niveau = "✅ Bon plan"
     hubs = hubs_de(opt)
-    precision = ""
-    if opt["type"] == "OJ" or (opt["type"] == "HUB" and opt["retour_vers"] != x):
-        precision = f", retour {VILLES_DEPART.get(opt['retour_vers'], nom_ville(opt['retour_vers']))}"
+    # précision courte : direct / 2 billets / retour Rabat / via Istanbul
     if hubs:
-        precision += f", via {nom_ville(hubs[0])}"
+        precision = f"via {nom_ville(hubs[0])}"
+    elif opt["retour_vers"] != x:
+        precision = ("retour "
+                     + VILLES_DEPART.get(opt["retour_vers"], nom_ville(opt["retour_vers"])))
     elif opt["type"] == "2B":
-        precision += ", 2 billets"
-    titre = (f"{d_ville} ⇄ {a_ville} dès {prix} MAD A/R"
-             + (f" (-{reduction}%" if reduction and reduction > 0 else " (")
-             + (", " if reduction and reduction > 0 else "")
-             + f"{TYPES[opt['type']]}{precision})")
-    titre = titre.replace("(, ", "(")
+        precision = "2 billets"
+    else:
+        b0 = opt["legs"][0]
+        precision = texte_escales(max(b0["escales"], b0.get("escales_retour", 0)))
+    reduc = f"-{reduction}%, " if reduction and reduction > 0 else ""
+    titre = f"{d_ville} ⇄ {a_ville} dès {prix} MAD A/R ({reduc}{precision})"
     return {"d_ville": d_ville, "a_ville": a_ville, "arrivee": arrivee,
             "prix": prix, "reduction": reduction, "niveau": niveau,
             "hubs": hubs, "titre": titre}
@@ -1488,11 +1496,15 @@ def publier(etat, c: dict, opt: dict, confirme: bool) -> bool:
         "tmd_retour_ville": (VILLES_DEPART.get(opt["retour_vers"], nom_ville(opt["retour_vers"]))
                              if opt["retour_vers"] != c["x"] else ""),
     }
+    corps = {
+        "title": txt["titre"],
+        "slug": slug_propre(f"{txt['d_ville']} {txt['a_ville']} {txt['prix']} mad"),
+        "content": contenu, "status": "publish", "meta": meta}
+    if id_maj:
+        # deal existant devenu moins cher : il remonte en tête de liste
+        corps["date_gmt"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     try:
-        r = requests.post(url, headers=entetes_wp(), timeout=30, json={
-            "title": txt["titre"],
-            "slug": slug_propre(f"{txt['d_ville']} {txt['a_ville']} {txt['prix']} mad"),
-            "content": contenu, "status": "publish", "meta": meta})
+        r = requests.post(url, headers=entetes_wp(), timeout=30, json=corps)
     except requests.RequestException as e:
         print(f"  ❌ WordPress injoignable : {e}")
         return False
