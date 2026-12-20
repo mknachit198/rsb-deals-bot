@@ -1,4 +1,5 @@
 """Décision finale sur les achats complets d'un seul trajet. Aucun accès réseau."""
+from collections import Counter
 from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_CEILING
 import re
@@ -8,11 +9,23 @@ from urllib.parse import urlsplit
 from routes import AEROPORTS, BASES, route
 
 BAD = (ValueError, TypeError, KeyError, IndexError, AttributeError, ArithmeticError, OverflowError)
+# Motifs de rejet comptés pendant un scan : ils disent pourquoi une réponse
+# d'API valide n'a pas donné d'offre publiable.
+REJETS = Counter()
 
 
-def ensure(test):
+def ensure(test, reason="coherence"):
     if not test:
-        raise ValueError("contrôle de cohérence")
+        raise ValueError("rejet:" + reason)
+
+
+def why(e):
+    text = str(e.args[0]) if e.args else ""
+    if text.startswith("rejet:"):
+        return text[6:]
+    if isinstance(e, KeyError):
+        return "champ_absent:" + text[:30]
+    return type(e).__name__
 
 
 def instant(s):
@@ -22,13 +35,15 @@ def instant(s):
 
 
 def fresh(ts, now):
-    ensure(-60 <= now - ts <= 1800)
+    ensure(-60 <= now - ts <= 1800, "prix_trop_ancien")
     return ts
 
 
 def price(p, currency, *, signal=False):
-    ensure(signal or p["status"] == "verified")
-    ensure(p["currency"] == currency and type(p["amount"]) in (int, float))
+    ensure(signal or p["status"] == "verified", "prix_non_verifie")
+    iso = str(p["currency"])
+    ensure(iso == currency, "devise_" + (iso if re.fullmatch("[A-Z]{3}",iso) else "invalide"))
+    ensure(type(p["amount"]) in (int, float), "montant")
     x = Decimal(str(p["amount"])) * 100
     ensure(x.is_finite() and 0 < x <= 100000000 and x == x.to_integral())
     return int(x)
@@ -46,52 +61,54 @@ def vendor(link, currency):
     ensure(not u.hostname.endswith((".localhost", ".internal", ".local")))
     specificity = link.get("specificity") or "unknown"
     ensure(specificity in ("exact_flight", "search_results", "unknown"))
-    name = link["provider_name"].strip()
-    ensure(1 <= len(name) <= 90 and not re.search(r'[<>\x00-\x1f]', name))
+    # Même règle que sanitize_text_field() de WordPress, sinon tout le lot est refusé.
+    name = " ".join(link["provider_name"].split())
+    ensure(1 <= len(name) <= 90 and len(name.encode()) <= 160 and not re.search(r'[<>\x00-\x1f]', name)
+           and not re.search(r'%[0-9A-Fa-f]{2}', name), "nom_vendeur")
     return dict(cents=price(link["price"], currency), url=url, name=name,
                 specificity=specificity, airline=link.get("provider_type") == "airline")
 
 
 def segments(it, key, a, b, day, now):
     source = it[key]["segments"]
-    ensure(1 <= len(source) <= 2 and not it[key].get("self_transfer"))
+    ensure(1 <= len(source) <= 2 and not it[key].get("self_transfer"), "escales")
     items = []
     for s in source:
         origin, dest = s["departure_airport"], s["arrival_airport"]
-        ensure(all(re.fullmatch("[A-Z]{3}", c) for c in (origin, dest)) and origin != dest)
+        ensure(all(re.fullmatch("[A-Z]{3}", c) for c in (origin, dest)) and origin != dest, "aeroport")
         start, end = instant(s["departure_time_utc"]), instant(s["arrival_time_utc"])
-        ensure(now < start < end and end - start <= 86400)
+        ensure(now < start < end and end - start <= 86400, "horaires")
         if items:
-            ensure(items[-1]["to"] == origin and 0 < start - items[-1]["end"] <= 86400)
+            ensure(items[-1]["to"] == origin and 0 < start - items[-1]["end"] <= 86400, "correspondance")
         depart, land = s["departure_time_local"], s["arrival_time_local"]
         for stamp, utc in ((depart, start), (land, end)):
-            ensure("T" in stamp and abs(datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc).timestamp()-utc) <= 14*3600)
+            ensure("T" in stamp and abs(datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc).timestamp()-utc) <= 14*3600, "heure_locale")
         flight = s["marketing_carrier_code"] + " " + str(s["flight_number"])
-        ensure(re.fullmatch(r"[A-Z0-9]{2,3} [A-Z0-9]{1,8}", flight))
+        ensure(re.fullmatch(r"[A-Z0-9]{2,3} [A-Z0-9]{1,8}", flight), "numero_vol")
         items.append(dict(flight=flight, origin=origin, to=dest, start=start, end=end,
                           depart=depart[:16], land=land[:16]))
-    ensure(items[0]["origin"] == a and items[-1]["to"] == b and items[0]["depart"][:10] == day)
+    ensure(items[0]["origin"] == a and items[-1]["to"] == b and items[0]["depart"][:10] == day, "trajet_ou_date")
     return items
 
 
 def itinerary(it, pair, now):
     o, d, out, back = pair
-    ensure(not it.get("self_transfer") and it.get("cabin_class", "economy") == "economy")
+    ensure(not it.get("self_transfer") and it.get("cabin_class", "economy") == "economy", "cabine_ou_auto_transfert")
     legs = {"outbound": segments(it, "outbound", o, d, out, now)}
     if back:
         legs["inbound"] = segments(it, "inbound", d, o, back, now)
-        ensure(legs["inbound"][0]["start"] > legs["outbound"][-1]["end"])
+        ensure(legs["inbound"][0]["start"] > legs["outbound"][-1]["end"], "retour_avant_aller")
     else:
-        ensure(not it.get("inbound"))
+        ensure(not it.get("inbound"), "retour_inattendu")
     return legs
 
 
 def purchases(reply, ref, pair, currency, now):
     """Les liens d'un même groupe sont interchangeables. Chaque groupe est obligatoire."""
     it = reply["itinerary"]
-    ensure(not it.get("ignav_id") or it["ignav_id"] == ref["ignav_id"])
+    ensure(not it.get("ignav_id") or it["ignav_id"] == ref["ignav_id"], "ignav_id_different")
     legs = itinerary(it, pair, now)
-    ensure(legs == itinerary(ref, pair, now))
+    ensure(legs == itinerary(ref, pair, now), "itineraire_modifie")
     seen, basket = set(), []
     for group in reply["booking_options"]:
         keys = group["legs"]
@@ -102,11 +119,13 @@ def purchases(reply, ref, pair, currency, now):
         for link in group["links"]:
             try:
                 options.append(vendor(link, currency))
-            except BAD:
-                continue
+            except BAD as e:
+                REJETS["lien:" + why(e)] += 1
+        ensure(options, "groupe_sans_lien_prix_verifie")
         best = min(options, key=lambda v: (v["cents"], v["specificity"] != "exact_flight", not v["airline"]))
         basket.append(dict(best, legs=sorted(keys, reverse=True)))
-    ensure(seen == legs.keys() and sum(g["cents"] for g in basket) == price(it["price"], currency))
+    ensure(seen == legs.keys(), "trajet_sans_achat")
+    ensure(sum(g["cents"] for g in basket) == price(it["price"], currency), "total_liens_different")
     basket.sort(key=lambda g: g["legs"][0] != "outbound")
     return legs, basket
 
@@ -122,17 +141,20 @@ def lookup(api, pair, market, now, count=2):
     if not result:
         return []
     try:
-        observed = fresh(instant(result["observed_at"]), now)
+        # L'heure de réception ne prouve pas l'heure du relevé.
+        observed = fresh(instant(result["observed_at"]), now) if result.get("observed_at") is not None else None
+        if observed is None:
+            REJETS["info:heure_recherche_inconnue"] += 1
         pool = []
         for it in result["itineraries"]:
             try:
-                if not isinstance(it.get("ignav_id"), str) or not it["ignav_id"]:
-                    continue
+                ensure(isinstance(it.get("ignav_id"), str) and it["ignav_id"], "sans_ignav_id")
                 legs = itinerary(it, pair, now)
                 pool.append((price(it["price"], cur), legs["outbound"][0]["flight"].split()[0], it))
-            except BAD:
-                continue
-    except BAD:
+            except BAD as e:
+                REJETS["recherche:" + why(e)] += 1
+    except BAD as e:
+        REJETS["reponse:" + why(e)] += 1
         return []
     pool.sort(key=lambda row: row[0])
     # Tester aussi une autre compagnie si son devis est à moins de 10 %.
@@ -149,15 +171,18 @@ def lookup(api, pair, market, now, count=2):
         seen.add(code)
         reply = api("booking-links", dict(ignav_id=code, allow_third_party=True))
         try:
-            ts = min(observed, fresh(instant(reply["observed_at"]), now)) if reply.get("observed_at") else observed
+            stamps = [] if observed is None else [observed]
+            if reply.get("observed_at") is not None:
+                stamps.append(fresh(instant(reply["observed_at"]), now))
+            ts = min(stamps, default=now)
             legs, groups = purchases(reply, it, pair, cur, now)
-            offers.append(dict(market=market, currency=cur, observed=ts, legs=legs, groups=groups))
-        except BAD:
-            continue
+            offers.append(dict(market=market, currency=cur, observed=ts, dated=bool(stamps), legs=legs, groups=groups))
+        except BAD as e:
+            REJETS["achat:" + why(e)] += 1
     return offers
 
 
-def compare(api, pair, now, fx=None, split=False):
+def compare(api, pair, now, fx=None, split=False, *, allow_undated=True):
     o, d, out, back = pair
     ensure(o in BASES and d in AEROPORTS and 3 <= (date.fromisoformat(back)-date.fromisoformat(out)).days <= 21)
     offers = lookup(api, pair, "MA", now)
@@ -170,8 +195,12 @@ def compare(api, pair, now, fx=None, split=False):
                 if go["legs"]["outbound"][-1]["end"] >= ret["legs"]["outbound"][0]["start"]:
                     continue
                 offers.append(dict(market="MA", currency="MAD", observed=min(go["observed"], ret["observed"]),
+                                   dated=go["dated"] and ret["dated"],
                                    legs=dict(outbound=go["legs"]["outbound"], inbound=ret["legs"]["outbound"]),
                                    groups=go["groups"]+[dict(ret["groups"][0], legs=["inbound"])]))
+    if not allow_undated:
+        REJETS["achat:heure_inconnue"] += sum(not f["dated"] for f in offers)
+        offers = [f for f in offers if f["dated"]]
     for f in offers:
         foreign = f["currency"] != "MAD"
         rate, stamp = fx if foreign else ("1", "")

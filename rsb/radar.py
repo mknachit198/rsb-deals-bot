@@ -9,38 +9,26 @@ import re
 import statistics
 import sys
 import time
-from urllib import error, parse, request
+import traceback
+import uuid
+from urllib import parse
 
+import prix
 from prix import BAD, compare, convert, ensure, evaluate, price
+from reseau import Failure, NetError, fetch_json, request_json
 from routes import AEROPORTS, BASES, PRIORITES, route
 
-
-class Failure(Exception):
-    pass
-
-
-class Direct(request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+PAID = ("apercu", "production")
+# Une écriture déjà transmise ne doit pas être répétée. En cas de
+# réponse perdue, le reçu peut être relu avec /status.
+WP_POLICY = {"status": dict(retries=2, unsent_only=False),
+             "reserve": dict(retries=1, unsent_only=True),
+             "submit": dict(retries=1, unsent_only=True)}
 
 
 def fetch(url, data=None, headers=None, timeout=42):
-    head = {"Accept": "application/json", "User-Agent": "RSB-Radar/6.0"}
-    head.update(headers or {})
-    if data is not None:
-        head["Content-Type"] = "application/json"
-        data = json.dumps(data, allow_nan=False).encode()
-    try:
-        req = request.Request(url, data=data, headers=head)
-        with request.build_opener(Direct()).open(req, timeout=timeout) as r:
-            obj = json.loads(r.read(6000000))
-            if not isinstance(obj, dict):
-                raise Failure("Format JSON inattendu")
-            return obj
-    except error.HTTPError as e:
-        raise Failure("HTTP " + str(e.code)) from None
-    except (ValueError, OSError, error.URLError, EOFError):
-        raise Failure("Réseau ou JSON invalide") from None
+    """Un seul essai, pour les fournisseurs payants. Lève NetError détaillé."""
+    return request_json(url, data, headers, timeout=(min(10, timeout), timeout))[0]
 
 
 def secret(name):
@@ -50,18 +38,57 @@ def secret(name):
     return v
 
 
-def wordpress(endpoint, data):
+def wp_root():
     root = secret("WP_URL").rstrip("/")
     if not re.fullmatch(r'https://[A-Za-z0-9.-]+(?:/[\w.-]+)*', root):
         raise Failure("WP_URL doit être une adresse HTTPS sans wp-admin.")
+    return root
+
+
+def wordpress(endpoint, data):
+    root = wp_root()
     token = base64.b64encode((secret("WP_USER")+":"+secret("WP_APP_PASSWORD")).encode()).decode()
     try:
-        result = fetch(root+"/wp-json/rsb/v6/"+endpoint, data, {"Authorization": "Basic "+token})
-    except Failure as e:
-        raise Failure("WordPress /"+endpoint+" — "+str(e)) from None
+        result, meta = fetch_json(root+"/wp-json/rsb/v6/"+endpoint, data,
+                                  {"Authorization": "Basic "+token}, timeout=(10, 40),
+                                  log=print, **WP_POLICY[endpoint])
+    except NetError as e:
+        hint = HINTS.get(e.status) or HINTS.get(e.category, "")
+        if endpoint == "reserve" and e.sent and e.category != "http":
+            hint += " La réservation a peut-être été enregistrée : attendre 20 min avant de relancer."
+        if endpoint == "submit":
+            hint += " Le quota du lot a déjà été réservé. Vérifier « Dernier lot » dans Outils → RSB V6."
+        raise Failure(f"WordPress /{endpoint} — {e}" + (" → " + hint.strip() if hint.strip() else "")) from e
+    print(f"  WordPress /{endpoint} : HTTP {meta['status']} en {meta['elapsed']:.1f} s via {meta['ip']}")
     if result.get("protocol") != 6:
         raise Failure("Connecteur WordPress V6 manquant")
+    if endpoint == "status":
+        if not (all(type(result.get(k)) is bool for k in ("live", "ready"))
+                and all(type(result.get(k)) is int and result[k]>=0 for k in ("today", "month"))):
+            raise Failure("Réponse /status incomplète. Aucun appel tarifaire.")
     return result
+
+
+HINTS = {
+    "connect_timeout": "Connexion TCP sans réponse. Le réseau, un pare-feu ou le serveur peuvent être en cause. "
+                       "Consulter les journaux de l’hébergeur à l’heure UTC indiquée.",
+    "connect_refused": "Port 443 fermé ou service web arrêté.",
+    "unreachable": "Aucune route vers le serveur depuis ce runner.",
+    "dns": "Nom de domaine introuvable : vérifier RSB6_WP_URL et le DNS.",
+    "tls_certificate": "Certificat HTTPS invalide ou expiré.",
+    "tls": "Échec de la négociation HTTPS.",
+    "tls_timeout": "Négociation HTTPS sans réponse.",
+    "read_timeout": "Connexion établie mais WordPress n'a pas répondu à temps (PHP lent ou bloqué).",
+    "reset": "Connexion coupée par le serveur ou un intermédiaire.",
+    "redirect": "Redirection : RSB6_WP_URL doit être l'adresse finale exacte (https, avec ou sans www).",
+    "not_json": "Réponse non JSON : page de cache, de protection ou erreur PHP.",
+    401: "Identifiant ou mot de passe d'application refusé, ou en-tête Authorization retiré par le serveur.",
+    403: "Accès refusé : rôle Robot RSB V6, is_ssl() côté WordPress ou pare-feu/CDN.",
+    404: "Route absente : extension RSB V6 désactivée ou permaliens.",
+    409: "Une autre opération RSB V6 est en cours.",
+    422: "Lot ou réservation refusés par WordPress (quotas, mode ou données).",
+    429: "Limitation de débit de l'hébergeur ou du CDN.",
+}
 
 
 def get_fx(day):
@@ -95,8 +122,12 @@ class Budget:
         try:
             return fetch("https://ignav.com/api/fares/"+service, payload, {"X-Api-Key": secret("IGNAV_API_KEY")})
         except Failure as e:
-            self.errors[service+" "+str(e)] += 1
-            if str(e) in ("HTTP 401", "HTTP 402", "HTTP 403", "HTTP 429") or sum(self.errors.values()) >= 6:
+            status = getattr(e, "status", None)
+            label = (f"HTTP {status} {getattr(e, 'code', '')}".strip() if status
+                     else getattr(e, "category", str(e)))
+            self.errors[service+" "+label] += 1
+            if status in (401, 402, 403, 429) or str(e) in ("HTTP 401", "HTTP 402", "HTTP 403", "HTTP 429") \
+                    or sum(self.errors.values()) >= 6:
                 self.remaining = 0
             return {}
 
@@ -207,11 +238,15 @@ def extra(pool, seq, fx, serp):
 def scan(grant, history, fx, api, now):
     day = datetime.fromtimestamp(now, timezone.utc).date()
     seq = grant["seq"]-1
+    prix.REJETS.clear()
     pool = Signals(day, history)
     extra(pool, seq, fx, grant.get("serp"))
     count = min(7, max(1, grant["calls"]//6))
     # Un axe prioritaire du rapport, puis rotation et opportunités des autres sources.
     axes = [PRIORITES[seq % 4]]
+    if count == 2:
+        # Diversifier le deuxième calendrier au lieu de chercher deux fois Djeddah.
+        axes.append(["CMN-MAD","RAK-ORY","TNG-BCN","RBA-MAD","FEZ-BVA","AGA-BGY","NDR-CRL","OUD-ORY"][seq % 8])
     if count > 2:
         for pair in pool.ranked():
             axis = "-".join(pair[:2])
@@ -240,33 +275,161 @@ def scan(grant, history, fx, api, now):
             queue.append(active[n])
         if n < len(ranked):
             queue.append(ranked[n])
-    answers, checked = [], []
+    answers, checked, incomplete = [], [], 0
     for i, pair in enumerate(dict.fromkeys(queue)):
         if api.remaining < 2:
             break
-        checked.append(pair)
-        item = compare(api, pair, int(time.time()), fx, split=(i == 0 and api.remaining >= (10 if fx else 7)))
+        before = sum(api.errors.values())
+        # Laisser de quoi vérifier un deuxième départ quand la réserve est petite.
+        split = i == 0 and api.remaining >= (13 if fx else 10)
+        item = compare(api, pair, int(time.time()), fx, split=split,
+                       allow_undated=grant.get("mode") == "apercu" and grant.get("dated_preview",False))
         if item:
             item.update(evaluate(history, pair, item["mad"], day))
+            if not item["dated"]:
+                item.update(deal=False,record=False)
             answers.append(item)
+            checked.append(pair)
+        elif sum(api.errors.values()) != before or api.remaining < 1:
+            # Une panne ou une recherche incomplète ne prouve pas la disparition du vol.
+            incomplete += 1
+        else:
+            checked.append(pair)
     return dict(offers=answers, checked=checked, history=pool.updates(),
                 stats=dict(sources=dict(pool.sources), calls=dict(api.stats), errors=dict(api.errors),
-                           candidates=len(ranked), currency="MA+FR" if fx else "MA"))
+                           candidates=len(ranked), currency="MA+FR" if fx else "MA",
+                           incomplets=incomplete, rejets={k:v for k,v in prix.REJETS.items() if v}))
+
+
+def summary(text):
+    path = os.getenv("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(text)
+
+
+def diagnostic():
+    """Contrôle sans fournisseur de vols, sans réservation, sans collecte d'IP externe."""
+    root = wp_root()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    print("Diagnostic RSB 6.0.3 ·",now, "· Python", sys.version.split()[0])
+    rows = ["## Diagnostic RSB · "+now+"\n\n"]
+    public = None
+    try:
+        public, meta = fetch_json(root+"/wp-json/rsb/v6/vols", timeout=(7, 15), log=print)
+        if type(public.get("live")) is not bool or not isinstance(public.get("offers"), list):
+            public = None
+            raise Failure("forme JSON incorrecte")
+        text = f"GET /vols · HTTP {meta['status']} en {meta['elapsed']:.1f} s"
+        print(text)
+        rows.append("- "+text+"\n")
+    except Failure as e:
+        print("GET /vols indisponible —", e)
+        rows.append("- GET /vols en échec. Voir le journal.\n")
+    try:
+        status = wordpress("status", {})
+    except Failure as e:
+        category = getattr(e.__cause__, "category", "configuration ou format")
+        summary("".join(rows)+f"- POST /status en échec ({category}). Aucune réservation.\n")
+        raise
+    version = status.get("version", "")
+    version = version if isinstance(version,str) and re.fullmatch(r"\d+\.\d+\.\d+",version) else "antérieure à 6.0.3"
+    print("Connexion V6 réussie. Extension",version,"· Public =",status["live"],"· Prêt =",status["ready"],
+          "· Solde V6 du jour =",status["today"],"· du mois =",status["month"])
+    rows += [f"- POST /status réussi · extension {version}\n",
+             f"- Soldes applicatifs du jour et du mois · {status['today']} / {status['month']}\n"]
+    if not public or status["live"] != public["live"]:
+        summary("".join(rows)+"- Contrôler le flux public et le cache avant le prochain aperçu.\n")
+        raise Failure("Flux public inaccessible ou incohérent avec /status. Vérifier le cache et le connecteur.")
+    if status.get("first_preview") is True:
+        print("Aperçu exceptionnel actif. Vérifier le solde réel Ignav avant toute confirmation.")
+        rows.append("- Aperçu exceptionnel actif pour cette journée UTC. Aucun appel SerpApi prévu.\n")
+    if not status.get("receipts"):
+        print("Mettez à jour le connecteur WordPress pour les modes payants.")
+        rows.append("- Extension à mettre à jour avant un mode payant.\n")
+    elif not status["ready"] or min(status["today"],status["month"]) < 3 or status.get("busy"):
+        rows.append("- Connexion opérationnelle. Réservation indisponible, vérifier Outils → RSB V6.\n")
+        print("Réservation indisponible. Contrôler les compteurs ou le lot en cours dans WordPress.")
+    else:
+        rows.append("- Connexion et compteurs disponibles. Aucun fournisseur tarifaire interrogé.\n")
+    summary("".join(rows))
+    return status
+
+
+def submit_batch(batch, grant):
+    """Une seule transmission du lot. Un accusé perdu se vérifie par lecture."""
+    receipt = uuid.uuid4().hex
+    try:
+        ack = wordpress("submit", dict(batch, token=grant["token"], receipt=receipt))
+        if os.getenv("RSB_REQUIRE_603") == "1" and ack.get("receipt") != receipt:
+            raise Failure("Reçu du lot non concordant. Vérifier le dernier lot dans WordPress sans relancer.")
+        return ack
+    except Failure as failure:
+        err = failure.__cause__
+        if not (isinstance(err, NetError) and err.sent and
+                (err.category in ("read_timeout", "reset", "not_json", "bad_shape") or err.status in (502,503,504))):
+            raise
+        try:
+            ack = wordpress("status", {}).get("ack", {})
+        except Failure:
+            raise failure
+        if not isinstance(ack, dict) or ack.get("receipt") != receipt:
+            raise failure
+        print("Lot reçu par WordPress. Confirmation retrouvée sans renvoi.")
+        return ack
+
+
+def report_batch(batch, outcome, mode):
+    rejected = int(outcome.get("rejected", 0))
+    count = int(outcome.get("confirmed", len(batch["offers"])-rejected))
+    print(mode, "· Offres acceptées dans ce lot",count,"· Actives",outcome["active"],
+          "· Contrôles",len(batch["checked"]),"· Écartées par WordPress",rejected)
+    rows = [f"## RSB V6 · {mode}\n\n{count} offres acceptées, {rejected} écartées par WordPress, "
+            f"{outcome['active']} actives au total.\n\n"]
+    ids = outcome.get("accepted_ids", [])
+    if count and mode == "apercu":
+        dated = sum(1 for v in batch["offers"] if v.get("dated")
+                    and "_".join(v[k] for k in ("o","d","out","back")) in ids)
+        rows.append(f"{dated} offre(s) datée(s) dans ce lot. Voir Outils → RSB V6 → Ouvrir mon aperçu privé.\n")
+    elif count:
+        rows.append("| Trajet | Aller | Retour | MAD | Marché | Achats | Relevé daté |\n|---|---|---|---:|---|---:|---|\n")
+        for v in batch["offers"]:
+            key = "_".join(v[k] for k in ("o","d","out","back"))
+            if (ids or rejected) and key not in ids:
+                continue
+            dated = "oui" if v.get("dated") else "non, privé"
+            rows.append(f"|{v['o']} → {v['d']}|{v['out']}|{v['back']}|{v['mad']}|{v['market']}|{len(v['groups'])}|{dated}|\n")
+    for key in ("calls","errors","rejets"):
+        stats = batch["stats"].get(key,{})
+        if stats:
+            rows.append("\n"+key+" · "+", ".join(f"{k} {n}" for k,n in sorted(stats.items()))+"\n")
+    summary("".join(rows))
+    if count <= 0 or not batch["offers"]:
+        raise Failure("Aucun tarif accepté dans ce lot. Consulter les erreurs et rejets avant un nouvel essai.")
 
 
 def main(mode):
-    if mode not in ("connexion", "apercu", "production"):
+    if mode not in ("connexion", "diagnostic") + PAID:
         raise Failure("Mode non autorisé")
+    if mode == "diagnostic":
+        diagnostic()
+        return
     status = wordpress("status", {})
     print("Connexion V6 réussie. Public =", status["live"], "• Solde V6 du jour =", status["today"],
           "• Solde V6 du mois =", status["month"])
     if mode == "connexion":
         return
-    if os.getenv("RSB_MODE") != mode:
-        raise Failure("Positionner la variable RSB_MODE sur le mode choisi.")
+    # Seul le workflow unifié transmet la confirmation. Un ancien cron ne peut pas suffire.
+    if os.getenv("RSB_CONFIRM") != mode:
+        raise Failure("Mode payant non confirmé : lancer le workflow avec la confirmation "
+                      f"{mode.upper()} (variable RSB_CONFIRM={mode}).")
+    if os.getenv("RSB_REQUIRE_603") == "1" and not status.get("receipts"):
+        raise Failure("Installer le connecteur WordPress 6.0.3 avant la recherche. Aucune réservation.")
     secret("IGNAV_API_KEY")
     if mode == "production" and not status["live"]:
         raise Failure("Activer la vitrine dans WordPress avant le mode production.")
+    if status.get("busy"):
+        raise Failure("Un lot est encore réservé dans WordPress. Vérifier Outils → RSB V6.")
     if not status["ready"]:
         raise Failure("Quotas non initialisés dans Outils → RSB V6.")
     if min(status["today"], status["month"]) < 3:
@@ -283,27 +446,45 @@ def main(mode):
     if os.getenv("RSB6_SERPAPI_KEY"):
         os.environ["SERPAPI_KEY"] = os.environ["RSB6_SERPAPI_KEY"]
     grant = wordpress("reserve", {"mode": mode, "serp": google})
+    if (type(grant.get("calls")) is not int
+        or not 3 <= grant["calls"] <= min(status["today"], status["month"], 12 if mode=="apercu" else 38)
+        or type(grant.get("serp")) is not bool or (grant["serp"] and not google)
+        or not isinstance(grant.get("token"),str) or not grant["token"]
+        or not isinstance(grant.get("deadline"),(int,float)) or grant["deadline"] <= time.time()
+        or type(grant.get("seq")) is not int or grant["seq"] < 1):
+        raise Failure("Réservation incohérente. Aucun fournisseur tarifaire interrogé. Vérifier les compteurs WordPress.")
     print("Réservation Ignav", grant["calls"], "• SerpApi", int(grant["serp"]))
     if not fx:
         print("Taux EUR/MAD récent indisponible. France et cache EUR ignorés.")
+    grant.update(mode=mode, dated_preview=status.get("receipts") is True)
+    day = datetime.fromtimestamp(now,timezone.utc).date()
     for key, vals in (grant.get("history") or {}).items():
-        hist.setdefault(key, {}).update(vals)
+        recent = {d:v for d,v in vals.items() if 1 <= (day-date.fromisoformat(d)).days <= 90}
+        if len(recent) >= 7:
+            hist[key] = dict(vals)
+        else:
+            hist.setdefault(key, {}).update(vals)
     batch = scan(grant, hist, fx, Budget(grant), now)
     print(json.dumps(batch["stats"], ensure_ascii=False))
-    for item in batch["offers"]:
-        print(item["o"], item["d"], item["out"], item["back"], item["mad"], "MAD",
-              item["market"], len(item["groups"]), "achat(s)", item["compared"], "plan(s) contrôlé(s)")
-    outcome = wordpress("submit", dict(batch, token=grant["token"]))
-    print(mode, "• Offres actives", outcome["active"], "• Contrôles", len(batch["checked"]))
-    path = os.getenv("GITHUB_STEP_SUMMARY")
-    if path:
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(f"## RSB V6 · {mode}\n\n{outcome['active']} offres actives · {len(batch['checked'])} dates contrôlées\n\n")
-            f.write("| Trajet | Aller | Retour | MAD | Marché | Achats | Devis complets |\n|---|---|---|---:|---|---:|---:|\n")
-            for v in batch["offers"]:
-                f.write(f"|{v['o']} → {v['d']}|{v['out']}|{v['back']}|{v['mad']}|{v['market']}|{len(v['groups'])}|{v['compared']}|\n")
-    if not batch["offers"]:
-        raise Failure("Aucun résultat vérifiable. Consulter les compteurs sans relancer en boucle.")
+    # Le rapport technique ne conserve ni le jeton, ni les liens de réservation.
+    keep = os.getenv("RUNNER_TEMP")
+    if keep:
+        try:
+            redacted = dict(stats=batch["stats"], checked=len(batch["checked"]), offers=len(batch["offers"]))
+            Path(keep, "rsb-v6-lot.json").write_text(json.dumps(redacted,ensure_ascii=False),encoding="utf-8")
+        except OSError:
+            print("Rapport local indisponible.")
+    outcome = submit_batch(batch, grant)
+    if os.getenv("RSB_REQUIRE_603") == "1":
+        ids = outcome.get("accepted_ids")
+        sent = {"_".join(v[k] for k in ("o","d","out","back")) for v in batch["offers"]}
+        if (not isinstance(ids,list) or not all(isinstance(i,str) for i in ids)
+                or len(set(ids)) != len(ids) or not set(ids) <= sent
+                or outcome.get("confirmed") != len(ids)
+                or outcome.get("rejected") != len(batch["offers"])-len(ids)
+                or type(outcome.get("active")) is not int or outcome["active"] < len(ids)):
+            raise Failure("Bilan WordPress incohérent. Vérifier le dernier lot sans nouvelle réservation.")
+    report_batch(batch, outcome, mode)
 
 
 if __name__ == "__main__":
@@ -313,5 +494,7 @@ if __name__ == "__main__":
         print("Arrêt contrôlé —", e)
         sys.exit(1)
     except Exception as e:
-        print("Arrêt technique —", type(e).__name__)
+        # Type et emplacement seulement : un message brut pourrait contenir une URL avec clé.
+        where = traceback.extract_tb(e.__traceback__)[-1]
+        print("Arrêt technique —", type(e).__name__, f"{Path(where.filename).name}:{where.lineno}")
         sys.exit(1)
