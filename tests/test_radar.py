@@ -1,6 +1,8 @@
 """Cas synthétiques, sans réseau ni identifiants. Les URL .example ne vendent aucun billet."""
 from datetime import datetime, timedelta, timezone
+import contextlib
 import copy
+import io
 import json
 import os
 from pathlib import Path
@@ -174,13 +176,15 @@ class Tests(unittest.TestCase):
         with patch.object(radar,"fetch",return_value=dict(base="EUR",quote="MAD",date=dateplus(-6),rate=10.8)):
             self.assertIsNone(radar.get_fx(DAY))
     def test_connection_free(self):
-        with patch.object(radar,"wordpress",return_value=dict(live=False,today=0,month=0)) as post, patch.object(radar,"fetch") as get:
+        # Sortie capturée : sinon le journal GitHub affiche une fausse « Connexion V6 réussie ».
+        with patch.object(radar,"wordpress",return_value=dict(live=False,today=0,month=0)) as post, patch.object(radar,"fetch") as get, \
+                contextlib.redirect_stdout(io.StringIO()):
             radar.main("connexion")
             get.assert_not_called()
             post.assert_called_once_with("status",{})
     def test_no_paid_default(self):
         with patch.dict(os.environ,{},clear=True),patch.object(radar,"wordpress",return_value=dict(live=False,today=0,month=0)) as post:
-            with self.assertRaises(radar.Failure):
+            with self.assertRaises(radar.Failure), contextlib.redirect_stdout(io.StringIO()):
                 radar.main("apercu")
             post.assert_called_once()
     def test_scan(self):
