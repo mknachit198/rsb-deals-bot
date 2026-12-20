@@ -1,0 +1,61 @@
+name: RSB V6 - Aperçu privé
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmer:
+        description: "Je confirme un aperçu privé (jusqu’à 12 appels Ignav potentiellement payants, sans publication)"
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rsb-v6-sync
+  cancel-in-progress: false
+
+jobs:
+  apercu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - name: Contrôler la demande de lancement
+        env:
+          CONFIRMATION: ${{ inputs.confirmer }}
+          BRANCHE: ${{ github.ref }}
+          DEFAUT: ${{ github.event.repository.default_branch }}
+          TENTATIVE: ${{ github.run_attempt }}
+        run: |
+          if [ "$BRANCHE" != "refs/heads/$DEFAUT" ]; then
+            echo "::error::Choisissez la branche par défaut du dépôt."
+            exit 1
+          fi
+          if [ "$CONFIRMATION" != "true" ] || [ "$TENTATIVE" != "1" ]; then
+            echo "::error::Aucun appel effectué. Utilisez Run workflow et cochez la confirmation pour un nouvel aperçu."
+            exit 1
+          fi
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Vérifier le robot hors ligne
+        run: |
+          test -s rsb/radar.py
+          test -s rsb/historique.json
+          test -s tests/test_radar.py
+          python -m json.tool rsb/historique.json >/dev/null
+          python -m unittest discover -s tests -p test_radar.py >/dev/null
+      - name: Lancer un aperçu privé sur WordPress
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.confirmer && github.run_attempt == '1' }}
+        env:
+          RSB_MODE: 'apercu'
+          WP_URL: ${{ secrets.RSB6_WP_URL }}
+          WP_USER: ${{ secrets.RSB6_WP_USER }}
+          WP_APP_PASSWORD: ${{ secrets.RSB6_WP_APP_PASSWORD }}
+          IGNAV_API_KEY: ${{ secrets.RSB6_IGNAV_API_KEY || secrets.IGNAV_API_KEY }}
+          TP_TOKEN: ${{ secrets.TP_TOKEN }}
+        run: python -u rsb/radar.py apercu
