@@ -1,0 +1,138 @@
+# Ajouter ce seul fichier dans .github/workflows/rsb-v6.yml
+# Déclenchement manuel. Aucune clé ni écriture dans le dépôt.
+name: RSB V6 - Pilote
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  historique:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Lire l'historique existant
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            data/etat.json
+          sparse-checkout-cone-mode: false
+
+      - name: Détecter les records hors seuils
+        shell: bash
+        run: |
+          python3 -I - <<'RSB_PY'
+          """Pilote RSB. Lecture seule, sans import du bot ni de ses clés."""
+          import csv
+          import json
+          import math
+          import os
+          import re
+          import statistics
+          from datetime import date, timedelta, datetime, timezone
+          from pathlib import Path
+
+          # Barème figé pour le pilote. Les codes non cartographiés sont signalés.
+          GROUPES = {
+          700: 'AGP ALC BCN BIO FNC LIS LPA MAD OPO OVD SVQ TCI VLC',
+          900: 'AMS BER BLQ BOD BRU CGN CTA DUS EAP FKB FRA GVA LIL LYS MIL MPL MRS MUC NAP NCE NTE NUE PAR PSA ROM RTM TLS TRN VCE ZRH',
+          1000: 'AYT IST',
+          1200: 'ATH BUD PRG VIE WAW GDN CPH STO MLA LON MAN EDI DUB SOF',
+          1500: 'CAI HRG SSH TUN MIR',
+          2000: 'JED MED',
+          2500: 'AUH DXB SHJ DOH DKR ABJ BKO CKY NKC'}
+          GRILLE={d:k for k,group in GROUPES.items() for d in group.split()}
+          SANS_GRILLE = set('ALG BEG BOG BTS BUS BVC CAY CPT DPS EVN JNB KJA KRR KUL KWI LAD LAX LED LIM MCX MIA MLE MOW MSQ NYC OMS OUA RAI RIO SAO SEZ SHA SID SVX TBS TIA VOG VXE YMQ YTO'.split())
+          def calcule(h):
+              if not isinstance(h,dict) or not h:
+                  raise ValueError("Aucun historique exploitable dans data/etat.json")
+              jours=set()
+              lignes=[]
+              couvertes=0
+              for route, historique in sorted(h.items()):
+                  if not re.fullmatch('[A-Z]{3}-[A-Z]{3}',route) or not isinstance(historique,dict):
+                      raise ValueError("Clé ou structure de liaison invalide.")
+                  destination=route[4:]
+                  grille=GRILLE.get(destination,0)
+                  connue=bool(grille) or destination in SANS_GRILLE
+                  observations=[]
+                  for jour, triplet in sorted(historique.items()):
+                      d=date.fromisoformat(jour)
+                      if jour!=d.isoformat() or not isinstance(triplet,list) or len(triplet)!=3:
+                          raise ValueError("Format attendu : date ISO et [médiane, minimum, nombre].")
+                      if not all(type(x) in (int,float) and math.isfinite(x) and 0<x<=10000000 for x in triplet):
+                          raise ValueError("Valeur historique non valide.")
+                      mediane,prix,n=triplet
+                      jours.add(d)
+                      observations=[v for v in observations if v[0]>=d-timedelta(days=90)]
+                      if len(observations)>=7:
+                          ref=round(statistics.median(v[1] for v in observations))
+                          avant=min(v[2] for v in observations)
+                          gain=avant-prix
+                          record=prix<avant
+                          seuil=prix<=max(.60*ref,grille)
+                          priorite=record and prix<=.8*ref and gain>=max(30,.01*avant)
+                          if record:
+                              if seuil:
+                                  statut='seuil_v5'
+                              elif not connue:
+                                  statut='grille_inconnue'
+                              else:
+                                  statut='prioritaire' if priorite else 'surveiller'
+                              lignes.append(dict(jour=jour,route=route,prix=prix,avant=avant,ref=ref,
+                                  gain=gain,jours=len(observations),statut=statut))
+                          couvertes+=1
+                      observations.append((d,mediane,prix))
+              if not jours:
+                  raise ValueError("Historique vide.")
+              lignes.sort(key=lambda l:(l['jour'],l['statut']=='prioritaire',l['gain']),reverse=True)
+              return dict(format='rsb-v6-pilote-1',debut=min(jours).isoformat(),fin=max(jours).isoformat(),
+                          jours=len(jours),routes=len(h),comparaisons=couvertes,records=lignes)
+
+          def main():
+              source=Path('data/etat.json')
+              if not source.is_file() or source.is_symlink():
+                  raise SystemExit('Le fichier data/etat.json doit exister sur la branche choisie.')
+              bilan=calcule(json.loads(source.read_text(encoding='utf-8'))['histo'])
+              out=Path(os.environ['RUNNER_TEMP'])/'rsb-v6-rapport'
+              out.mkdir(exist_ok=True,parents=True)
+              (out/'signal.json').write_text(json.dumps(bilan,ensure_ascii=False),encoding='utf-8')
+              with (out/'records.csv').open('w',encoding='utf-8-sig',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames='jour route prix avant ref gain jours statut'.split(),delimiter=';')
+                  w.writeheader()
+                  w.writerows(bilan['records'])
+              records=bilan['records']
+              fin=bilan['fin']
+              hors=[r for r in records if r['statut'] in ('prioritaire','surveiller')]
+              prioritaires=[r for r in hors if r['statut']=='prioritaire']
+              dernier=[r for r in prioritaires if r['jour']==fin]
+              inconnues=sum(r['statut']=='grille_inconnue' for r in records)
+              texte=['# RSB V6 · Pilote sans publication','',
+                     f"Historique du {bilan['debut']} au {fin} · {bilan['routes']} liaisons · {bilan['comparaisons']} comparaisons.",
+                     '',f"Sur la période, {len(records)} records stricts dont {len(hors)} hors seuils connus et {len(prioritaires)} prioritaires hors seuils. {inconnues} records à classer avec une grille complémentaire.",
+                     '',f'## {len(dernier)} piste(s) prioritaire(s) au dernier relevé du {fin}','',
+                     'Ces minima historiques doivent être contrôlés. Le fichier ne contient pas les dates de vol ni les prix vendeurs.']
+              if date.fromisoformat(fin)<datetime.now(timezone.utc).date()-timedelta(days=1):
+                  texte+=['','**Attention, le dernier relevé date de plus d’un jour.**']
+              if dernier:
+                  texte+=['','| Liaison | Minimum MAD | Ancien minimum | Gain MAD |','| --- | ---: | ---: | ---: |']
+                  for r in dernier[:50]:
+                      texte.append(f"| {r['route']} | {r['prix']} | {r['avant']} | {r['gain']} |")
+              texte+=['','Le fichier signal.json de l’artefact rsb-v6-rapport peut être ouvert dans WordPress, Outils → RSB V6. Le CSV contient tous les records stricts de la période.']
+              Path(os.environ['GITHUB_STEP_SUMMARY']).write_text('\n'.join(texte)+'\n',encoding='utf-8')
+              print(f"Rapport produit pour {fin}. Aucun appel aux fournisseurs ni à WordPress.")
+          if __name__=='__main__':
+              main()
+          RSB_PY
+
+      - name: Conserver le rapport pendant sept jours
+        uses: actions/upload-artifact@v7
+        with:
+          name: rsb-v6-rapport
+          path: |
+            ${{ runner.temp }}/rsb-v6-rapport/signal.json
+            ${{ runner.temp }}/rsb-v6-rapport/records.csv
+          if-no-files-found: error
+          retention-days: 7
