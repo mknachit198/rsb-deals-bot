@@ -1,0 +1,60 @@
+name: RSB V6 - Radar
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "tests et connexion sont gratuits. apercu et production utilisent les quotas."
+        required: true
+        default: tests
+        type: choice
+        options:
+          - tests
+          - connexion
+          - apercu
+          - production
+  schedule:
+    - cron: "17 3,9,15,21 * * *"
+
+permissions:
+  contents: read
+concurrency:
+  group: rsb-v6-sync
+  cancel-in-progress: false
+
+jobs:
+  radar:
+    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.RSB_MODE == 'production') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Tester hors ligne
+        run: |
+          test -f tests/test_radar.py
+          python -m unittest discover -v -s tests -p test_radar.py
+      - name: Tester la connexion WordPress sans interroger les fournisseurs
+        if: ${{ inputs.mode == 'connexion' }}
+        env:
+          WP_URL: ${{ secrets.RSB6_WP_URL }}
+          WP_USER: ${{ secrets.RSB6_WP_USER }}
+          WP_APP_PASSWORD: ${{ secrets.RSB6_WP_APP_PASSWORD }}
+        run: python rsb/radar.py connexion
+      - name: Rechercher et synchroniser les tarifs
+        if: ${{ github.event_name == 'schedule' || inputs.mode == 'apercu' || inputs.mode == 'production' }}
+        env:
+          RSB_MODE: ${{ vars.RSB_MODE }}
+          MODE: ${{ inputs.mode || 'production' }}
+          WP_URL: ${{ secrets.RSB6_WP_URL }}
+          WP_USER: ${{ secrets.RSB6_WP_USER }}
+          WP_APP_PASSWORD: ${{ secrets.RSB6_WP_APP_PASSWORD }}
+          IGNAV_API_KEY: ${{ secrets.RSB6_IGNAV_API_KEY || secrets.IGNAV_API_KEY }}
+          TP_TOKEN: ${{ secrets.TP_TOKEN }}
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+          RSB6_SERPAPI_KEY: ${{ secrets.RSB6_SERPAPI_KEY }}
+        run: python rsb/radar.py "$MODE"
