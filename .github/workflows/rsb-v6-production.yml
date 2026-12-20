@@ -1,55 +1,132 @@
 name: RSB V6 - Radar
+run-name: "RSB V6.0.3 · ${{ github.event_name == 'schedule' && 'production' || inputs.mode }}"
+
+# Point d'entrée unique de la V6.
+#   tests      : tests hors ligne, aucun réseau
+#   diagnostic : GET /vols et POST /status, sans appel tarifaire
+#   apercu     : recherche payante, résultats privés (confirmation APERCU)
+#   production : recherche payante, vitrine publique (confirmation PRODUCTION)
+# La planification ne tourne que si la variable de dépôt RSB_PRODUCTION vaut « oui ».
+# tests et diagnostic peuvent tourner sur une branche de travail ; les modes payants
+# uniquement sur la branche par défaut.
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "tests et connexion sont gratuits. apercu et production utilisent les quotas."
-        required: true
-        default: tests
+        description: "tests et diagnostic sont gratuits. apercu et production consomment des quotas."
         type: choice
-        options:
-          - tests
-          - connexion
-          - apercu
-          - production
+        required: true
+        default: diagnostic
+        options: [tests, diagnostic, apercu, production]
+      confirmation:
+        description: "Modes payants uniquement : tapez APERCU ou PRODUCTION"
+        type: string
+        required: false
+        default: ""
   schedule:
     - cron: "17 3,9,15,21 * * *"
 
 permissions:
   contents: read
+  actions: read
+
 concurrency:
   group: rsb-v6-sync
   cancel-in-progress: false
 
 jobs:
   radar:
-    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.RSB_MODE == 'production') }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && vars.RSB_PRODUCTION == 'oui') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 24
+    timeout-minutes: 32
+    env:
+      MODE: ${{ github.event_name == 'schedule' && 'production' || inputs.mode }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Contrôler la demande
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+          EVENEMENT: ${{ github.event_name }}
+          TENTATIVE: ${{ github.run_attempt }}
+          BRANCHE: ${{ github.ref }}
+          DEFAUT: ${{ github.event.repository.default_branch }}
+        run: |
+          case "$MODE" in
+            tests|diagnostic) echo "Mode gratuit : $MODE" ;;
+            apercu|production)
+              if [ "$BRANCHE" != "refs/heads/$DEFAUT" ]; then
+                echo "::error::Modes payants réservés à la branche $DEFAUT."
+                exit 1
+              fi
+              if [ "$TENTATIVE" != "1" ]; then
+                echo "::error::Relance refusée pour un mode payant. Lancez une nouvelle exécution avec Run workflow."
+                exit 1
+              fi
+              ATTENDU=$(printf '%s' "$MODE" | tr '[:lower:]' '[:upper:]')
+              if [ "$EVENEMENT" != "schedule" ] && [ "$CONFIRMATION" != "$ATTENDU" ]; then
+                echo "::error::Aucun appel effectué. Tapez $ATTENDU dans le champ confirmation."
+                exit 1
+              fi
+              echo "Mode payant confirmé : $MODE" ;;
+            *) echo "::error::Mode inconnu"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Tester hors ligne
+
+      - name: Vérifier les fichiers et tester hors ligne
+        env:
+          RSB_PLUGIN_DIR: tests/php
         run: |
-          test -f tests/test_radar.py
-          python -m unittest discover -v -s tests -p test_radar.py
-      - name: Tester la connexion WordPress sans interroger les fournisseurs
-        if: ${{ inputs.mode == 'connexion' }}
+          test -s rsb/reseau.py
+          test -s rsb/historique.json
+          test -s rsb/routes.py
+          test -s tests/test_consolidation.py
+          test -s tests/php/validation.php
+          command -v php >/dev/null
+          python -m json.tool rsb/historique.json >/dev/null
+          python -m unittest discover -s tests -p 'test_*.py'
+
+      - name: Diagnostic réseau et WordPress (gratuit)
+        if: ${{ env.MODE != 'tests' }}
         env:
           WP_URL: ${{ secrets.RSB6_WP_URL }}
           WP_USER: ${{ secrets.RSB6_WP_USER }}
           WP_APP_PASSWORD: ${{ secrets.RSB6_WP_APP_PASSWORD }}
-        run: python rsb/radar.py connexion
-      - name: Rechercher et synchroniser les tarifs
-        if: ${{ github.event_name == 'schedule' || inputs.mode == 'apercu' || inputs.mode == 'production' }}
+        run: python -u rsb/radar.py diagnostic
+
+      - name: Vérifier que la V5 ne dépense plus sur le même compte
+        if: ${{ env.MODE == 'apercu' || env.MODE == 'production' }}
         env:
-          RSB_MODE: ${{ vars.RSB_MODE }}
-          MODE: ${{ inputs.mode || 'production' }}
+          GH_TOKEN: ${{ github.token }}
+          INDEPENDANTS: ${{ vars.RSB_QUOTAS_SEPARES }}
+        run: |
+          if [ ! -f .github/workflows/scan.yml ] || [ "$INDEPENDANTS" = "oui" ]; then
+            exit 0
+          fi
+          API="repos/$GITHUB_REPOSITORY/actions/workflows/scan.yml"
+          ETAT=$(gh api "$API" --jq '.state')
+          case "$ETAT" in
+            disabled_*) ;;
+            *) echo "::error::Vérifiez que Scan RSB (V5) est en pause avant de partager les quotas."; exit 1 ;;
+          esac
+          NB=$(gh api "$API/runs?per_page=100" --jq '[.workflow_runs[] | select(.status != "completed")] | length')
+          if [ "$NB" != "0" ]; then
+            echo "::error::Un lancement V5 est encore en cours ou en attente."
+            exit 1
+          fi
+          echo "V5 en pause. Vérification en lecture seule."
+
+      - name: Rechercher et synchroniser (payant)
+        if: ${{ env.MODE == 'apercu' || env.MODE == 'production' }}
+        env:
+          RSB_REQUIRE_603: "1"
+          RSB_CONFIRM: ${{ env.MODE }}
           WP_URL: ${{ secrets.RSB6_WP_URL }}
           WP_USER: ${{ secrets.RSB6_WP_USER }}
           WP_APP_PASSWORD: ${{ secrets.RSB6_WP_APP_PASSWORD }}
@@ -57,4 +134,13 @@ jobs:
           TP_TOKEN: ${{ secrets.TP_TOKEN }}
           SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
           RSB6_SERPAPI_KEY: ${{ secrets.RSB6_SERPAPI_KEY }}
-        run: python rsb/radar.py "$MODE"
+        run: python -u rsb/radar.py "$MODE"
+
+      - name: Conserver les compteurs sans billets ni liens (7 jours)
+        if: ${{ always() && (env.MODE == 'apercu' || env.MODE == 'production') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: rsb-v6-compteurs
+          path: ${{ runner.temp }}/rsb-v6-lot.json
+          if-no-files-found: ignore
+          retention-days: 7
