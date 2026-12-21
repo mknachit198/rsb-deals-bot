@@ -131,6 +131,9 @@ def purchases(reply, ref, pair, currency, now):
 
 
 def lookup(api, pair, market, now, count=2):
+    # Chaque recherche doit laisser au moins un appel pour contrôler le lien.
+    if api.remaining < 2:
+        return []
     o, d, out, back = pair
     cur = "MAD" if market == "MA" else "EUR"
     query = dict(origin=o, destination=d, market=market, adults=1, departure_date=out,
@@ -163,13 +166,22 @@ def lookup(api, pair, market, now, count=2):
         pool.insert(1, pool.pop(alt))
     offers, seen = [], set()
     for _, _, it in pool:
-        if len(seen) >= count:
+        if len(seen) >= count or api.remaining <= 0:
             break
         code = it["ignav_id"]
         if code in seen:
             continue
         seen.add(code)
+        # Budget renvoie aussi {} à l’échéance ou en cas d’erreur réseau.
+        # Ne compter comme invalide qu’une réponse effectivement reçue.
+        sent_before = api.stats["booking-links"]
+        errors_before = sum(api.errors.values())
         reply = api("booking-links", dict(ignav_id=code, allow_third_party=True))
+        if not reply:
+            if api.stats["booking-links"] == sent_before:
+                break
+            if sum(api.errors.values()) != errors_before:
+                continue
         try:
             stamps = [] if observed is None else [observed]
             if reply.get("observed_at") is not None:
@@ -185,7 +197,10 @@ def lookup(api, pair, market, now, count=2):
 def compare(api, pair, now, fx=None, split=False, *, allow_undated=True):
     o, d, out, back = pair
     ensure(o in BASES and d in AEROPORTS and 3 <= (date.fromisoformat(back)-date.fromisoformat(out)).days <= 21)
-    offers = lookup(api, pair, "MA", now)
+    # Avec quatre appels et un taux de change disponible, comparer un
+    # devis complet par marché. Sinon le dernier appel FR resterait sans lien.
+    limit_ma = 1 if fx and api.remaining == 4 else 2
+    offers = lookup(api, pair, "MA", now, limit_ma)
     if fx:
         offers += lookup(api, pair, "FR", now)
     if split:
