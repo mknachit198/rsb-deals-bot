@@ -1,6 +1,7 @@
 """RSB V6. Python 3.11+, bibliothèque standard. Aucune dépense sans réservation WordPress."""
 import base64
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 import json
 import os
@@ -8,13 +9,14 @@ from pathlib import Path
 import re
 import statistics
 import sys
+import threading
 import time
 import traceback
 import uuid
 from urllib import parse
 
 import prix
-from prix import BAD, compare, convert, ensure, evaluate, price
+from prix import BAD, anomaly, ceiling, compare, convert, ensure, evaluate, price, usual
 from reseau import Failure, NetError, fetch_json, request_json
 from routes import AEROPORTS, BASES, PRIORITES, route
 
@@ -139,6 +141,7 @@ class Signals:
         self.quotes = {}
         self.sources = Counter()
         self.cal = defaultdict(dict)
+        self.alerts = 0
 
     def add(self, src, o, d, out, back, mad):
         if o not in BASES or d not in AEROPORTS or not 1 <= mad <= 1000000:
@@ -150,26 +153,29 @@ class Signals:
         if pair not in self.quotes or self.quotes[pair][0] > mad:
             self.quotes[pair] = mad, src
         self.sources[src] += 1
-        if src == "calendrier":
-            values = self.cal[route(o, d)]
-            values[out] = min(mad, values.get(out, mad))
+        values = self.cal[route(o, d)]
+        values[out] = min(mad, values.get(out, mad))
 
     def ranked(self):
-        def score(pair):
-            p, source = self.quotes[pair]
-            v = evaluate(self.history, pair, p, self.day)
-            base = v["reference"] or AEROPORTS[pair[1]][1] or 2000
-            return (0 if v["record"] else 1 if v["deal"] else 2,
-                    p/base + (.05 if source == "cache" else 0), p, pair)
-        # Conserver les retours distincts. Donner un tour à chaque axe.
-        groups = defaultdict(list)
-        for key in sorted(self.quotes, key=score):
-            groups[key[:2]].append(key)
-        return [v[i] for i in range(3) for v in groups.values() if len(v) > i]
+        """Anomalies d'abord, puis liaisons au prix habituel ou en dessous. Un tour par liaison."""
+        groups, bases = defaultdict(list), {}
+        for pair, (p, _) in self.quotes.items():
+            key = route(*pair[:2])
+            base = bases.setdefault(key, usual(self.history, pair, self.day))
+            limit = ceiling(base, pair)
+            if limit and p <= limit:
+                tier = 0 if anomaly(base, p) else 1 if base["reference"] else 2
+                # À baisse égale, préférer le billet le moins cher.
+                groups[key].append((tier, p/limit + p/10000, p, pair))
+        for rows in groups.values():
+            rows.sort()
+        self.alerts = sum(rows[0][0] == 0 for rows in groups.values())
+        return [row[3] for i in range(3) for row in sorted(v[i] for v in groups.values() if len(v) > i)]
 
     def updates(self):
+        """Relevé du jour par liaison : [médiane, minimum, nombre de dates]."""
         return {r: [round(statistics.median(v.values())), min(v.values()), len(v)]
-                for r, v in self.cal.items() if len(v) >= 7}
+                for r, v in self.cal.items() if len(v) >= 3}
 
 
 def calendar(api, pool, o, d, start, stay):
@@ -192,68 +198,110 @@ def calendar(api, pool, o, d, start, stay):
             continue
 
 
-def extra(pool, seq, fx, serp):
-    """Les sources externes proposent des dates. Elles ne fournissent jamais de lien publié."""
-    first = pool.day + timedelta(days=5)
-    if os.getenv("TP_TOKEN") and fx:
-        for i, origin in enumerate(BASES):
-            m = (first.month-1 + (seq+i)%6)
-            month = f"{first.year+m//12:04}-{m%12+1:02}"
-            q = dict(origin=origin, departure_at=month, one_way="false", sorting="price",
-                     unique="false", limit=1000, direct="false", currency="eur", cy="eur")
-            try:
-                time.sleep(.32)
-                data = fetch("https://api.travelpayouts.com/aviasales/v3/prices_for_dates?"+
-                             parse.urlencode(q), headers={"X-Access-Token": secret("TP_TOKEN")}, timeout=12)
-                ensure(data.get("success") is True and data.get("currency", "eur").lower() == "eur")
-                for item in data.get("data", []):
-                    try:
-                        o = item.get("origin_airport") or item["origin"]
-                        d = item.get("destination_airport") or item["destination"]
-                        ensure(o == origin)
-                        pool.add("cache", o, d, item["departure_at"][:10], item["return_at"][:10],
-                                 convert(round(float(item["price"])*100), fx[0]))
-                    except BAD:
-                        continue
-            except (Failure, *BAD):
-                pool.sources["erreurs_cache"] += 1
-                if pool.sources["erreurs_cache"] >= 2:
-                    break
-    if serp:
-        o, d = PRIORITES[(seq+11) % len(PRIORITES)].split("-")
-        params = dict(engine="google_flights_calendar", departure_id=o, arrival_id=d,
-                      date_range_start=first.isoformat(), date_range_end=(first+timedelta(days=60)).isoformat(),
-                      type=1, round_trip_days=7, currency="MAD", gl="ma", hl="fr", api_key=secret("SERPAPI_KEY"))
+CACHE = "https://api.travelpayouts.com/aviasales/v3/prices_for_dates?"
+
+
+class Radar:
+    """Relevé large du cache Travelpayouts, sans appel Ignav. Ne fournit jamais de prix publié."""
+    MONTHS, LIMIT, SECONDS, ERRORS = 6, 1100, 420, 40
+
+    def __init__(self, pool, rate):
+        self.pool, self.rate = pool, rate
+        self.lock = threading.Lock()
+        self.next = time.monotonic()
+        self.stop = self.next + self.SECONDS
+        self.calls = self.errors = 0
+        self.ways = defaultdict(dict)
+
+    def get(self, origin, dest, month, one_way):
+        with self.lock:
+            if self.calls >= self.LIMIT or self.errors >= self.ERRORS or time.monotonic() > self.stop:
+                return []
+            self.calls += 1
+            self.next = max(self.next, time.monotonic()) + .27
+            wait = self.next - time.monotonic()
+        time.sleep(max(0, wait))
+        q = dict(departure_at=month, one_way=str(one_way).lower(), sorting="price", unique="false",
+                 limit=1000, direct="false", currency="eur", cy="eur")
+        q.update({k: v for k, v in (("origin", origin), ("destination", dest)) if v})
         try:
-            data = fetch("https://serpapi.com/search?"+parse.urlencode(params))
-            for row in data["prices"]:
-                try:
-                    pool.add("google", o, d, row["outbound_date"], row["return_date"], round(float(row["price"])))
-                except BAD:
-                    continue
+            data = fetch(CACHE+parse.urlencode(q), headers={"X-Access-Token": secret("TP_TOKEN")}, timeout=20)
+            ensure(data.get("success") is True and data.get("currency", "eur").lower() == "eur")
+            return data.get("data") or []
         except (Failure, *BAD):
-            pool.sources["erreurs_google"] += 1
+            with self.lock:
+                self.errors += 1
+            return []
+
+    def read(self, task):
+        origin, dest, month, one_way = task
+        for item in self.get(*task):
+            try:
+                ensure(int(item.get("transfers") or 0) <= 1 and int(item.get("return_transfers") or 0) <= 1)
+                o = item.get("origin_airport") or item["origin"]
+                d = item.get("destination_airport") or item["destination"]
+                out = item["departure_at"][:10]
+                mad = convert(round(float(item["price"])*100), self.rate)
+                with self.lock:
+                    if one_way:
+                        day = self.ways[o, d]
+                        day[out] = min(mad, day.get(out, mad))
+                    else:
+                        self.pool.add("cache", o, d, out, item["return_at"][:10], mad)
+            except BAD:
+                continue
+
+    def combine(self):
+        """Deux allers simples du même aéroport : meilleur retour 3 à 21 jours après."""
+        for (o, d), go in list(self.ways.items()):
+            back = self.ways.get((d, o))
+            if o not in BASES or not back:
+                continue
+            for out, a in go.items():
+                start = date.fromisoformat(out)
+                choices = [(back[k], k) for k in ((start+timedelta(days=n)).isoformat() for n in range(3, 22)) if k in back]
+                if choices:
+                    b, ret = min(choices)
+                    self.pool.add("combine", o, d, out, ret, a+b)
+
+    def run(self):
+        first = self.pool.day.replace(day=1)
+        skip = 1 if self.pool.day.day > 20 else 0
+        months = []
+        for i in range(skip, skip+self.MONTHS):
+            m = first.month-1+i
+            months.append(f"{first.year+m//12:04}-{m%12+1:02}")
+        with ThreadPoolExecutor(6) as workers:
+            list(workers.map(self.read, [(o, None, m, False) for m in months for o in BASES]))
+            # Allers simples : liaisons déjà suivies, deux mois par passage à tour de rôle.
+            turn = int(self.pool.day.toordinal()*4 + datetime.now(timezone.utc).hour//6)
+            pair = [months[(turn*2+i) % self.MONTHS] for i in range(2)]
+            served = {route("CMN", d)[4:] for d in AEROPORTS}
+            known = sorted((k for k, v in self.pool.history.items()
+                            if len(v) >= 7 and k[:3] in BASES and k[4:] in served),
+                           key=lambda k: min(v[1] for v in self.pool.history[k].values()))
+            tasks = [t for k in known for m in pair for t in ((k[:3], k[4:], m, True), (k[4:], k[:3], m, True))]
+            list(workers.map(self.read, tasks))
+        self.combine()
+        if self.errors:
+            self.pool.sources["erreurs_cache"] = self.errors
+        print("Radar sans appel Ignav ·", self.calls, "lectures ·", self.errors, "erreurs ·",
+              len(self.pool.quotes), "trajets datés ·", len(self.pool.updates()), "liaisons relevées")
 
 
-def scan(grant, history, fx, api, now):
-    day = datetime.fromtimestamp(now, timezone.utc).date()
-    seq = grant["seq"]-1
-    prix.REJETS.clear()
+def gather(day, history, fx):
     pool = Signals(day, history)
-    extra(pool, seq, fx, grant.get("serp"))
-    count = min(7, max(1, grant["calls"]//6))
-    # Un axe prioritaire du rapport, puis rotation et opportunités des autres sources.
+    if os.getenv("TP_TOKEN") and fx:
+        Radar(pool, fx[0]).run()
+    return pool
+
+
+def fallback(api, pool, seq, calls):
+    """Secours si le cache ne répond pas : calendriers Ignav à tour de rôle."""
+    count = min(7, max(1, calls//6))
     axes = [PRIORITES[seq % 4]]
     if count == 2:
-        # Diversifier le deuxième calendrier au lieu de chercher deux fois Djeddah.
         axes.append(["CMN-MAD","RAK-ORY","TNG-BCN","RBA-MAD","FEZ-BVA","AGA-BGY","NDR-CRL","OUD-ORY"][seq % 8])
-    if count > 2:
-        for pair in pool.ranked():
-            axis = "-".join(pair[:2])
-            if axis not in axes:
-                axes.append(axis)
-            if len(axes) >= 3:
-                break
     for i in range(len(PRIORITES)):
         axis = PRIORITES[(seq*5+i+4) % len(PRIORITES)]
         if axis not in axes:
@@ -261,11 +309,19 @@ def scan(grant, history, fx, api, now):
         if len(axes) >= count:
             break
     for i, axis in enumerate(axes[:count]):
-        # Les 4 phases des axes prioritaires ne sont pas synchronisées avec les séjours.
         phase = (seq//4 if i == 0 else seq+i)
-        first = day + timedelta(days=4 + 31*((phase//4) % 6))
+        first = pool.day + timedelta(days=4 + 31*((phase//4) % 6))
         calendar(api, pool, *axis.split("-"), first, [7, 3, 4, 10][phase % 4])
+
+
+def scan(grant, history, fx, api, now, pool=None):
+    day = datetime.fromtimestamp(now, timezone.utc).date()
+    prix.REJETS.clear()
+    pool = pool or Signals(day, history)
+    if not pool.quotes:
+        fallback(api, pool, grant["seq"]-1, grant["calls"])
     ranked = pool.ranked()
+    shown = grant.get("prices") or {}
     active = [tuple(x) for x in grant.get("active", []) if x[0] in BASES and x[1] in AEROPORTS
               and date.fromisoformat(x[2]) >= day+timedelta(days=2)]
     # Recontrôler d'abord une offre en fin de vie puis alterner nouveauté et ancien tarif.
@@ -275,30 +331,44 @@ def scan(grant, history, fx, api, now):
             queue.append(active[n])
         if n < len(ranked):
             queue.append(ranked[n])
-    answers, checked, incomplete = [], [], 0
-    for i, pair in enumerate(dict.fromkeys(queue)):
+    answers, checked, incomplete, tally = [], [], 0, Counter()
+    done = set()
+    for pair in dict.fromkeys(queue):
         if api.remaining < 2:
             break
+        # Une deuxième date de la même liaison ne sert que si la première n'a rien donné.
+        if pair not in active and route(*pair[:2]) in done:
+            continue
         before = sum(api.errors.values())
-        # Laisser de quoi vérifier un deuxième départ quand la réserve est petite.
-        split = i == 0 and api.remaining >= (13 if fx else 10)
-        item = compare(api, pair, int(time.time()), fx, split=split,
+        base = usual(history, pair, day)
+        limit = ceiling(base, pair) or 2000
+        signal, source = pool.quotes.get(pair, (None, ""))
+        target = signal or shown.get("_".join(pair))
+        item = compare(api, pair, int(time.time()), fx, cap=limit, target=target, combo=source == "combine",
                        allow_undated=grant.get("mode") == "apercu" and grant.get("dated_preview",False))
+        if item and item["mad"] > limit:
+            item = None
+        complete = sum(api.errors.values()) == before and api.remaining >= 1
+        if item or complete:
+            checked.append(pair)
+            if signal and pair not in active:
+                kind = "anomalie" if anomaly(base, signal) else "signal"
+                tally[kind+"_teste"] += 1
+                tally[kind+"_confirme"] += bool(item and item["mad"] <= 1.1*signal)
+        else:
+            # Une panne ou une recherche incomplète ne prouve pas la disparition du vol.
+            incomplete += 1
         if item:
             item.update(evaluate(history, pair, item["mad"], day))
             if not item["dated"]:
                 item.update(deal=False,record=False)
             answers.append(item)
-            checked.append(pair)
-        elif sum(api.errors.values()) != before or api.remaining < 1:
-            # Une panne ou une recherche incomplète ne prouve pas la disparition du vol.
-            incomplete += 1
-        else:
-            checked.append(pair)
+            done.add(route(*pair[:2]))
     return dict(offers=answers, checked=checked, history=pool.updates(),
                 stats=dict(sources=dict(pool.sources), calls=dict(api.stats), errors=dict(api.errors),
-                           candidates=len(ranked), currency="MA+FR" if fx else "MA",
-                           incomplets=incomplete, rejets={k:v for k,v in prix.REJETS.items() if v}))
+                           candidates=len(ranked), anomalies=pool.alerts, currency="MA+FR" if fx else "MA",
+                           confirmation=dict(tally), incomplets=incomplete,
+                           rejets={k:v for k,v in prix.REJETS.items() if v}))
 
 
 def summary(text):
@@ -312,7 +382,7 @@ def diagnostic():
     """Contrôle sans fournisseur de vols, sans réservation, sans collecte d'IP externe."""
     root = wp_root()
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    print("Diagnostic RSB 6.0.3 ·",now, "· Python", sys.version.split()[0])
+    print("Diagnostic RSB 6.1.0 ·",now, "· Python", sys.version.split()[0])
     rows = ["## Diagnostic RSB · "+now+"\n\n"]
     public = None
     try:
@@ -399,7 +469,7 @@ def report_batch(batch, outcome, mode):
                 continue
             dated = "oui" if v.get("dated") else "non, privé"
             rows.append(f"|{v['o']} → {v['d']}|{v['out']}|{v['back']}|{v['mad']}|{v['market']}|{len(v['groups'])}|{dated}|\n")
-    for key in ("calls","errors","rejets"):
+    for key in ("calls","confirmation","errors","rejets"):
         stats = batch["stats"].get(key,{})
         if stats:
             rows.append("\n"+key+" · "+", ".join(f"{k} {n}" for k,n in sorted(stats.items()))+"\n")
@@ -442,29 +512,27 @@ def main(mode):
             hist.setdefault(key, {}).update(dates)
     now = int(time.time())
     fx = get_fx(datetime.fromtimestamp(now, timezone.utc).date())
-    google = bool(os.getenv("RSB6_SERPAPI_KEY")) or (mode == "production" and bool(os.getenv("SERPAPI_KEY")))
-    if os.getenv("RSB6_SERPAPI_KEY"):
-        os.environ["SERPAPI_KEY"] = os.environ["RSB6_SERPAPI_KEY"]
-    grant = wordpress("reserve", {"mode": mode, "serp": google})
+    if not fx:
+        print("Taux EUR/MAD récent indisponible. France et cache EUR ignorés.")
+    day = datetime.fromtimestamp(now,timezone.utc).date()
+    # Le relevé large passe avant la réservation : il n'entame ni le quota ni le délai du lot.
+    pool = gather(day, hist, fx)
+    grant = wordpress("reserve", {"mode": mode, "serp": False})
     if (type(grant.get("calls")) is not int
         or not 3 <= grant["calls"] <= min(status["today"], status["month"], 12 if mode=="apercu" else 38)
-        or type(grant.get("serp")) is not bool or (grant["serp"] and not google)
+        or grant.get("serp") is not False
         or not isinstance(grant.get("token"),str) or not grant["token"]
         or not isinstance(grant.get("deadline"),(int,float)) or grant["deadline"] <= time.time()
         or type(grant.get("seq")) is not int or grant["seq"] < 1):
         raise Failure("Réservation incohérente. Aucun fournisseur tarifaire interrogé. Vérifier les compteurs WordPress.")
-    print("Réservation Ignav", grant["calls"], "• SerpApi", int(grant["serp"]))
-    if not fx:
-        print("Taux EUR/MAD récent indisponible. France et cache EUR ignorés.")
+    print("Réservation Ignav", grant["calls"])
     grant.update(mode=mode, dated_preview=status.get("receipts") is True)
-    day = datetime.fromtimestamp(now,timezone.utc).date()
+    # Même source que la V5 : les relevés WordPress prolongent l'historique du dépôt.
     for key, vals in (grant.get("history") or {}).items():
-        recent = {d:v for d,v in vals.items() if 1 <= (day-date.fromisoformat(d)).days <= 90}
-        if len(recent) >= 7:
-            hist[key] = dict(vals)
-        else:
-            hist.setdefault(key, {}).update(vals)
-    batch = scan(grant, hist, fx, Budget(grant), now)
+        hist.setdefault(key, {}).update(vals)
+    batch = scan(grant, hist, fx, Budget(grant), max(now, int(time.time())), pool)
+    if status.get("wide_history") is not True:
+        batch["history"] = {}
     print(json.dumps(batch["stats"], ensure_ascii=False))
     # Le rapport technique ne conserve ni le jeton, ni les liens de réservation.
     keep = os.getenv("RUNNER_TEMP")

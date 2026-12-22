@@ -130,7 +130,8 @@ def purchases(reply, ref, pair, currency, now):
     return legs, basket
 
 
-def lookup(api, pair, market, now, count=2):
+def lookup(api, pair, market, now, count=2, *, first=False, cap=None):
+    """first : s'arrêter au premier achat valide. cap : ignorer les devis au-delà (centimes)."""
     # Chaque recherche doit laisser au moins un appel pour contrôler le lien.
     if api.remaining < 2:
         return []
@@ -160,6 +161,10 @@ def lookup(api, pair, market, now, count=2):
         REJETS["reponse:" + why(e)] += 1
         return []
     pool.sort(key=lambda row: row[0])
+    if cap is not None:
+        kept = [row for row in pool if row[0] <= cap]
+        REJETS["info:au_dessus_du_prix_habituel"] += bool(pool and not kept)
+        pool = kept
     # Tester aussi une autre compagnie si son devis est à moins de 10 %.
     if len(pool) > 2:
         alt = next((i for i, row in enumerate(pool) if row[1] != pool[0][1] and row[0] <= 1.10*pool[1][0]), 1)
@@ -189,30 +194,58 @@ def lookup(api, pair, market, now, count=2):
             ts = min(stamps, default=now)
             legs, groups = purchases(reply, it, pair, cur, now)
             offers.append(dict(market=market, currency=cur, observed=ts, dated=bool(stamps), legs=legs, groups=groups))
+            if first:
+                break
         except BAD as e:
             REJETS["achat:" + why(e)] += 1
     return offers
 
 
-def compare(api, pair, now, fx=None, split=False, *, allow_undated=True):
+def confirm(api, pair, now, fx, cap, target=None, combo=False):
+    """Contrôle économe d'un signal. Un deuxième marché ou deux allers simples ne sont
+    demandés que si le premier devis manque ou dépasse nettement le prix signalé."""
+    limit = cap*100 if cap else None
+    offers = lookup(api, pair, "MA", now, first=True, cap=limit)
+
+    def enough():
+        best = min((sum(g["cents"] for g in f["groups"]) for f in offers if f["currency"] == "MAD"), default=None)
+        return best is not None and (not target or best <= 105*target)
+    if not enough() and combo and api.remaining >= 4:
+        offers += singles(api, pair, now)
+    elif not enough() and fx:
+        offers += lookup(api, pair, "FR", now, first=True,
+                         cap=int(limit/float(fx[0])) if limit else None)
+    return offers
+
+
+def singles(api, pair, now):
+    o, d, out, back = pair
+    offers = []
+    for go in lookup(api, (o, d, out, None), "MA", now, 1):
+        for ret in lookup(api, (d, o, back, None), "MA", now, 1):
+            if go["legs"]["outbound"][-1]["end"] >= ret["legs"]["outbound"][0]["start"]:
+                continue
+            offers.append(dict(market="MA", currency="MAD", observed=min(go["observed"], ret["observed"]),
+                               dated=go["dated"] and ret["dated"],
+                               legs=dict(outbound=go["legs"]["outbound"], inbound=ret["legs"]["outbound"]),
+                               groups=go["groups"]+[dict(ret["groups"][0], legs=["inbound"])]))
+    return offers
+
+
+def compare(api, pair, now, fx=None, split=False, *, allow_undated=True, cap=None, target=None, combo=False):
     o, d, out, back = pair
     ensure(o in BASES and d in AEROPORTS and 3 <= (date.fromisoformat(back)-date.fromisoformat(out)).days <= 21)
-    # Avec quatre appels et un taux de change disponible, comparer un
-    # devis complet par marché. Sinon le dernier appel FR resterait sans lien.
-    limit_ma = 1 if fx and api.remaining == 4 else 2
-    offers = lookup(api, pair, "MA", now, limit_ma)
-    if fx:
-        offers += lookup(api, pair, "FR", now)
-    if split:
-        forwards = lookup(api, (o, d, out, None), "MA", now, 1)
-        for go in forwards:
-            for ret in lookup(api, (d, o, back, None), "MA", now, 1):
-                if go["legs"]["outbound"][-1]["end"] >= ret["legs"]["outbound"][0]["start"]:
-                    continue
-                offers.append(dict(market="MA", currency="MAD", observed=min(go["observed"], ret["observed"]),
-                                   dated=go["dated"] and ret["dated"],
-                                   legs=dict(outbound=go["legs"]["outbound"], inbound=ret["legs"]["outbound"]),
-                                   groups=go["groups"]+[dict(ret["groups"][0], legs=["inbound"])]))
+    if cap is not None:
+        offers = confirm(api, pair, now, fx, cap, target, combo)
+    else:
+        # Avec quatre appels et un taux de change disponible, comparer un
+        # devis complet par marché. Sinon le dernier appel FR resterait sans lien.
+        limit_ma = 1 if fx and api.remaining == 4 else 2
+        offers = lookup(api, pair, "MA", now, limit_ma)
+        if fx:
+            offers += lookup(api, pair, "FR", now)
+        if split:
+            offers += singles(api, pair, now)
     if not allow_undated:
         REJETS["achat:heure_inconnue"] += sum(not f["dated"] for f in offers)
         offers = [f for f in offers if f["dated"]]
@@ -226,11 +259,30 @@ def compare(api, pair, now, fx=None, split=False, *, allow_undated=True):
                                       f["market"] != "MA", -f["observed"]), default=None)
 
 
+def usual(hist, pair, day):
+    """Plancher habituel : médiane des prix les plus bas du jour, sur 30 jours."""
+    rows = [((day-date.fromisoformat(k)).days, v[1]) for k, v in hist.get(route(*pair[:2]), {}).items()]
+    prior = [(age, low) for age, low in rows if 1 <= age <= 90]
+    month = [low for age, low in prior if age <= 30]
+    if len(month) < 7:
+        return dict(reference=0, low30=0, previous=0, days=len(month))
+    return dict(reference=round(statistics.median(month)), low30=min(month),
+                previous=min(low for _, low in prior), days=len(month))
+
+
+def anomaly(base, mad):
+    """Au moins 15 % sous le plancher habituel et au plus bas sur 30 jours (2 % d'arrondi)."""
+    return bool(base["reference"] and mad <= .85*base["reference"] and mad <= 1.02*base["low30"])
+
+
+def ceiling(base, pair):
+    """Au-delà, le tarif est réel mais banal : il n'a pas sa place sur le radar."""
+    return base["reference"] or AEROPORTS[pair[1]][1]
+
+
 def evaluate(hist, pair, mad, day):
-    o, d, *_ = pair
-    prior = [v for k, v in hist.get(route(o, d), {}).items() if 1 <= (day-date.fromisoformat(k)).days <= 90]
-    ref = round(statistics.median(v[0] for v in prior)) if len(prior) >= 7 else 0
-    low = min(v[1] for v in prior) if ref else 0
+    base = usual(hist, pair, day)
+    ref, low = base["reference"], base["previous"]
     record = bool(ref and mad <= .8*ref and low - mad >= max(30, .01*low))
-    good = record or mad <= ref*.60 or mad <= AEROPORTS[d][1]
-    return dict(reference=ref, previous=low, days=len(prior), record=record, deal=good)
+    return dict(reference=ref, previous=low, days=base["days"], record=record,
+                deal=record or anomaly(base, mad))
