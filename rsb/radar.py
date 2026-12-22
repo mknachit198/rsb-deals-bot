@@ -156,21 +156,26 @@ class Signals:
         values = self.cal[route(o, d)]
         values[out] = min(mad, values.get(out, mad))
 
-    def ranked(self):
-        """Anomalies d'abord, puis liaisons au prix habituel ou en dessous. Un tour par liaison."""
-        groups, bases = defaultdict(list), {}
+    def ranked(self, seq=0):
+        """Une piste par liaison : anomalies d'abord, puis les moins chères, en alternant
+        les villes de départ. Un tiers différent des autres pistes passe devant à chaque lot."""
+        best = {}
         for pair, (p, _) in self.quotes.items():
-            key = route(*pair[:2])
-            base = bases.setdefault(key, usual(self.history, pair, self.day))
+            base = usual(self.history, pair, self.day)
             limit = ceiling(base, pair)
             if limit and p <= limit:
-                tier = 0 if anomaly(base, p) else 1 if base["reference"] else 2
-                # À baisse égale, préférer le billet le moins cher.
-                groups[key].append((tier, p/limit + p/10000, p, pair))
-        for rows in groups.values():
-            rows.sort()
-        self.alerts = sum(rows[0][0] == 0 for rows in groups.values())
-        return [row[3] for i in range(3) for row in sorted(v[i] for v in groups.values() if len(v) > i)]
+                tier = 0 if anomaly(base, p) else 1
+                row = (tier, p/(base["reference"] or limit) + p/2000, p, pair)
+                key = route(*pair[:2])
+                best[key] = min(row, best.get(key, row))
+        rows = sorted(best.values())
+        self.alerts = sum(r[0] == 0 for r in rows)
+        rank, turn = Counter(), []
+        for r in rows:
+            n = rank[r[0], r[3][0]]
+            rank[r[0], r[3][0]] += 1
+            turn.append(((r[0], (n+seq) % 3 if r[0] else 0, n), r))
+        return [r[3] for _, r in sorted(turn)]
 
     def updates(self):
         """Relevé du jour par liaison : [médiane, minimum, nombre de dates]."""
@@ -179,12 +184,14 @@ class Signals:
 
 
 def calendar(api, pool, o, d, start, stay):
+    """Un appel : 31 départs consécutifs. Renvoie [(prix, trajet)] du moins cher au plus cher."""
     finish = start + timedelta(days=30)
     response = api("cheapest-dates", dict(origin=o, destination=d, adults=1, max_stops=1,
                    market="MA", stay_days=stay,
                    departure_date_range=dict(start=start.isoformat(), end=finish.isoformat())))
     if not response or response.get("origin", o) != o or response.get("destination", d) != d:
-        return
+        return []
+    found = []
     for item in response.get("dates") or []:
         try:
             if item["status"] != "priced":
@@ -192,10 +199,12 @@ def calendar(api, pool, o, d, start, stay):
             a = date.fromisoformat(item["departure_date"])
             b = date.fromisoformat(item["return_date"])
             ensure(start <= a <= finish and (b-a).days == stay)
-            pool.add("calendrier", o, d, a.isoformat(), b.isoformat(),
-                     convert(price(item["price"], "MAD", signal=True), "1"))
+            mad = convert(price(item["price"], "MAD", signal=True), "1")
+            pool.add("calendrier", o, d, a.isoformat(), b.isoformat(), mad)
+            found.append((mad, (o, d, a.isoformat(), b.isoformat())))
         except BAD:
             continue
+    return sorted(found)
 
 
 CACHE = "https://api.travelpayouts.com/aviasales/v3/prices_for_dates?"
@@ -316,60 +325,75 @@ def fallback(api, pool, seq, calls):
 
 
 def scan(grant, history, fx, api, now, pool=None):
+    """Le cache dit quelle liaison regarder, le calendrier quelle date, le lien confirme le prix."""
     day = datetime.fromtimestamp(now, timezone.utc).date()
     prix.REJETS.clear()
     pool = pool or Signals(day, history)
     if not pool.quotes:
         fallback(api, pool, grant["seq"]-1, grant["calls"])
-    ranked = pool.ranked()
+    ranked = pool.ranked(grant["seq"])
+    alerts = pool.alerts
     shown = grant.get("prices") or {}
     active = [tuple(x) for x in grant.get("active", []) if x[0] in BASES and x[1] in AEROPORTS
               and date.fromisoformat(x[2]) >= day+timedelta(days=2)]
-    # Recontrôler d'abord une offre en fin de vie puis alterner nouveauté et ancien tarif.
-    queue = []
-    for n in range(max(len(ranked), len(active))):
-        if n < len(active):
-            queue.append(active[n])
-        if n < len(ranked):
-            queue.append(ranked[n])
-    answers, checked, incomplete, tally = [], [], 0, Counter()
-    done = set()
-    for pair in dict.fromkeys(queue):
-        if api.remaining < 2:
-            break
-        # Une deuxième date de la même liaison ne sert que si la première n'a rien donné.
-        if pair not in active and route(*pair[:2]) in done:
-            continue
+    known = {route(*p[:2]) for p in active}
+    fresh = [p for p in ranked if route(*p[:2]) not in known]
+    answers, checked, tally = {}, [], Counter()
+
+    def check(pair, target):
+        """Contrôle complet d'une date. Vrai si une offre est retenue."""
         before = sum(api.errors.values())
         base = usual(history, pair, day)
         limit = ceiling(base, pair) or 2000
-        signal, source = pool.quotes.get(pair, (None, ""))
-        target = signal or shown.get("_".join(pair))
-        item = compare(api, pair, int(time.time()), fx, cap=limit, target=target, combo=source == "combine",
+        item = compare(api, pair, int(time.time()), fx, cap=limit, target=target,
                        allow_undated=grant.get("mode") == "apercu" and grant.get("dated_preview",False))
         if item and item["mad"] > limit:
             item = None
-        complete = sum(api.errors.values()) == before and api.remaining >= 1
-        if item or complete:
-            checked.append(pair)
-            if signal and pair not in active:
-                kind = "anomalie" if anomaly(base, signal) else "signal"
-                tally[kind+"_teste"] += 1
-                tally[kind+"_confirme"] += bool(item and item["mad"] <= 1.1*signal)
-        else:
+        if not item and (sum(api.errors.values()) != before or api.remaining < 1):
             # Une panne ou une recherche incomplète ne prouve pas la disparition du vol.
-            incomplete += 1
+            tally["incomplet"] += 1
+            return False
+        checked.append(pair)
         if item:
             item.update(evaluate(history, pair, item["mad"], day))
             if not item["dated"]:
                 item.update(deal=False,record=False)
-            answers.append(item)
-            done.add(route(*pair[:2]))
-    return dict(offers=answers, checked=checked, history=pool.updates(),
+            answers[pair] = item
+        return bool(item)
+
+    def explore(pair):
+        """Deux dates au plus pour une liaison."""
+        signal, source = pool.quotes[pair]
+        if source == "calendrier":
+            dates = [(signal, pair)]
+        else:
+            out, back = (date.fromisoformat(x) for x in pair[2:])
+            start = max(day+timedelta(days=4), out-timedelta(days=15))
+            dates = calendar(api, pool, *pair[:2], start, (back-out).days)
+            tally["liaison_lue"] += 1
+        limit = ceiling(usual(history, pair, day), pair)
+        dates = [row for row in dates if row[0] <= limit][:2]
+        tally["liaison_retenue"] += bool(dates)
+        for mad, choice in dates:
+            if api.remaining < 2:
+                return
+            tally["date_testee"] += 1
+            if check(choice, mad):
+                tally["date_confirmee"] += answers[choice]["mad"] <= 1.1*mad
+                return
+
+    # Recontrôler d'abord une offre en fin de vie puis alterner nouveauté et ancien tarif.
+    for n in range(max(len(fresh), len(active))):
+        if n < len(active) and api.remaining >= 2:
+            check(active[n], shown.get("_".join(active[n])))
+        if n < len(fresh) and api.remaining >= 3:
+            explore(fresh[n])
+        if api.remaining < 2:
+            break
+    return dict(offers=list(answers.values()), checked=checked, history=pool.updates(),
                 stats=dict(sources=dict(pool.sources), calls=dict(api.stats), errors=dict(api.errors),
-                           candidates=len(ranked), anomalies=pool.alerts, currency="MA+FR" if fx else "MA",
-                           confirmation=dict(tally), incomplets=incomplete,
-                           rejets={k:v for k,v in prix.REJETS.items() if v}))
+                           candidates=len(ranked), anomalies=alerts, currency="MA+FR" if fx else "MA",
+                           confirmation=dict(tally), rejets={k:v for k,v in prix.REJETS.items() if v}))
 
 
 def summary(text):
@@ -387,7 +411,7 @@ def diagnostic():
     rows = ["## Diagnostic RSB · "+now+"\n\n"]
     public = None
     try:
-        public, meta = fetch_json(root+"/wp-json/rsb/v6/vols", timeout=(7, 15), log=print)
+        public, meta = fetch_json(root+f"/wp-json/rsb/v6/vols?t={int(time.time())}", timeout=(7, 15), log=print)
         if type(public.get("live")) is not bool or not isinstance(public.get("offers"), list):
             public = None
             raise Failure("forme JSON incorrecte")
@@ -492,7 +516,7 @@ def too_soon(status):
         return "un lot est déjà en cours"
     if min(status["today"], status["month"]) < 6:
         return "quota Ignav épuisé pour cette période"
-    public, _ = fetch_json(wp_root()+"/wp-json/rsb/v6/vols", timeout=(10, 20), log=print, retries=2)
+    public, _ = fetch_json(wp_root()+f"/wp-json/rsb/v6/vols?t={int(time.time())}", timeout=(10, 20), log=print, retries=2)
     seen = [f["observed"] for f in public.get("offers", []) if type(f.get("observed")) is int]
     age = time.time()-max(seen, default=0)
     return f"dernier relevé il y a {age/3600:.1f} h" if age < INTERVALLE else ""

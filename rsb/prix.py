@@ -201,18 +201,16 @@ def lookup(api, pair, market, now, count=2, *, first=False, cap=None):
     return offers
 
 
-def confirm(api, pair, now, fx, cap, target=None, combo=False):
-    """Contrôle économe d'un signal. Un deuxième marché ou deux allers simples ne sont
-    demandés que si le premier devis manque ou dépasse nettement le prix signalé."""
+def confirm(api, pair, now, fx, cap, target=None):
+    """Contrôle économe d'un signal. Le marché français n'est demandé que si le
+    premier devis manque ou dépasse nettement le prix signalé."""
     limit = cap*100 if cap else None
     offers = lookup(api, pair, "MA", now, first=True, cap=limit)
 
     def enough():
         best = min((sum(g["cents"] for g in f["groups"]) for f in offers if f["currency"] == "MAD"), default=None)
         return best is not None and (not target or best <= 105*target)
-    if not enough() and combo and api.remaining >= 4:
-        offers += singles(api, pair, now)
-    elif not enough() and fx:
+    if fx and not enough():
         offers += lookup(api, pair, "FR", now, first=True,
                          cap=int(limit/float(fx[0])) if limit else None)
     return offers
@@ -232,11 +230,11 @@ def singles(api, pair, now):
     return offers
 
 
-def compare(api, pair, now, fx=None, split=False, *, allow_undated=True, cap=None, target=None, combo=False):
+def compare(api, pair, now, fx=None, split=False, *, allow_undated=True, cap=None, target=None):
     o, d, out, back = pair
     ensure(o in BASES and d in AEROPORTS and 3 <= (date.fromisoformat(back)-date.fromisoformat(out)).days <= 21)
     if cap is not None:
-        offers = confirm(api, pair, now, fx, cap, target, combo)
+        offers = confirm(api, pair, now, fx, cap, target)
     else:
         # Avec quatre appels et un taux de change disponible, comparer un
         # devis complet par marché. Sinon le dernier appel FR resterait sans lien.
@@ -277,8 +275,9 @@ def anomaly(base, mad):
 
 
 def ceiling(base, pair):
-    """Au-delà, le tarif est réel mais banal : il n'a pas sa place sur le radar."""
-    return base["reference"] or AEROPORTS[pair[1]][1]
+    """Au-delà, le tarif est réel mais banal : il n'a pas sa place sur le radar.
+    Le seuil fixe de la destination ne donne jamais le badge « Bon plan » à lui seul."""
+    return max(base["reference"], AEROPORTS[pair[1]][1])
 
 
 def evaluate(hist, pair, mad, day):
