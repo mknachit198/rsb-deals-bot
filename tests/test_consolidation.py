@@ -139,7 +139,7 @@ class Scenarios(unittest.TestCase):
         self.assertGreaterEqual(len(r["checked"]),2)
         self.assertEqual(len({q["destination"] for op,q in api.log if op=="cheapest-dates"}),2)
 
-    def test_nouvel_historique_independant_apres_sept_jours(self):
+    def test_historique_wordpress_prolonge_celui_du_depot(self):
         series={str(DAY.fromordinal(DAY.toordinal()-i)):[2000,1500,10] for i in range(1,8)}
         grant=dict(calls=12,seq=1,history={"CMN-IST":series},deadline=time.time()+600,token="fake",serp=False)
         seen={}
@@ -151,7 +151,8 @@ class Scenarios(unittest.TestCase):
              patch.object(radar,"submit_batch",return_value=dict(active=0,confirmed=0,rejected=0,accepted_ids=[])):
             with self.assertRaisesRegex(radar.Failure,"Aucun tarif"):
                 radar.main("apercu")
-        self.assertEqual(seen,series)
+        self.assertEqual({k:seen[k] for k in series},series)
+        self.assertIn("2026-12-01",seen)
 
     def test_offre_ecartee_absente_du_resume(self):
         v=prix.compare(Mock(),PAIR,NOW)
