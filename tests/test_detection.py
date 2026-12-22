@@ -20,7 +20,13 @@ FX=("10",str(DAY))
 def past(low,n=20,key="FEZ-MAD"):
     return {key:{dateplus(-i):[low*2,low,20] for i in range(1,n+1)}}
 
-def strict(calls=12, adjust=None):
+def steady(service, r):
+    """Calendrier au même prix que le vendeur simulé : 600 MAD."""
+    if service=="cheapest-dates":
+        for i,row in enumerate(r["dates"]):
+            row["price"]["amount"]=600+i
+
+def strict(calls=12, adjust=steady):
     """Vrai Budget : aucun appel au-delà de la réservation."""
     mock=Mock(adjust)
     grant=dict(calls=calls,seq=1,mode="production",deadline=time.time()+1100)
@@ -57,38 +63,56 @@ class Detection(unittest.TestCase):
         self.assertFalse(prix.evaluate(past(500),pair,480,DAY)["deal"])
 
     def test_anomalie_passe_avant_les_autres(self):
-        h={**past(1000),**past(400,key="RAK-MAD"),**past(400,key="TNG-MAD")}
+        h={**past(2000,key="FEZ-IST"),**past(400,key="RAK-MAD"),**past(400,key="TNG-MAD")}
         pool=radar.Signals(DAY,h)
         pool.add("cache","RAK","MAD",dateplus(12),dateplus(19),390)
         pool.add("cache","TNG","MAD",dateplus(12),dateplus(19),900)
-        pool.add("cache","FEZ","MAD",dateplus(12),dateplus(19),700)
-        ranked=pool.ranked()
-        self.assertEqual([p[0] for p in ranked],["FEZ","RAK"])  # 900 dépasse le prix habituel
+        pool.add("cache","FEZ","IST",dateplus(12),dateplus(19),1200)
+        for seq in range(3):
+            self.assertEqual([p[0] for p in pool.ranked(seq)],["FEZ","RAK"])  # 900 dépasse la limite
         self.assertEqual(pool.alerts,1)
 
-    def test_deux_appels_par_offre_confirmee(self):
+    def test_trois_appels_par_offre_nouvelle(self):
         mock,grant,api,net=strict()
         pool=radar.Signals(DAY,past(1000))
-        pool.add("cache","FEZ","MAD",dateplus(12),dateplus(19),600)
+        pool.add("cache","FEZ","MAD",dateplus(30),dateplus(37),450)
         with net:
             r=radar.scan(grant,pool.history,FX,api,NOW,pool)
-        self.assertEqual(len(mock.log),2)
-        self.assertEqual((r["offers"][0]["mad"],r["offers"][0]["deal"],r["offers"][0]["record"]),(600,True,True))
-        self.assertEqual(r["stats"]["confirmation"],{"anomalie_teste":1,"anomalie_confirme":1})
+        self.assertEqual([s for s,_ in mock.log],["cheapest-dates","round-trip","booking-links"])
+        self.assertEqual(mock.log[0][1]["departure_date_range"]["start"],dateplus(15))
+        self.assertEqual(mock.log[0][1]["stay_days"],7)
+        v=r["offers"][0]
+        self.assertEqual((v["out"],v["mad"],v["deal"],v["record"]),(dateplus(15),600,True,True))
+        c=r["stats"]["confirmation"]
+        self.assertEqual((c["liaison_lue"],c["liaison_retenue"],c["date_testee"],c["date_confirmee"]),(1,1,1,1))
+
+    def test_un_seul_appel_si_la_liaison_est_devenue_chere(self):
+        def dear(service,r):
+            for row in r.get("dates",[]):
+                row["price"]["amount"]=1500
+        mock,grant,api,net=strict(adjust=dear)
+        pool=radar.Signals(DAY,past(1000))
+        pool.add("cache","FEZ","MAD",dateplus(30),dateplus(37),450)
+        with net:
+            r=radar.scan(grant,pool.history,FX,api,NOW,pool)
+        self.assertEqual([s for s,_ in mock.log],["cheapest-dates"])
+        self.assertEqual((r["offers"],r["checked"]),([],[]))
 
     def test_prix_disparu_non_publie_et_sans_appel_de_lien(self):
-        mock,grant,api,net=strict()
-        pool=radar.Signals(DAY,past(500))
+        def gone(service,r):                        # le vendeur demande bien plus que le calendrier
+            for it in r.get("itineraries",[]):
+                it["price"]["amount"]=1900
+        mock,grant,api,net=strict(adjust=gone)
+        pool=radar.Signals(DAY,past(1000))
         pool.add("cache","FEZ","MAD",dateplus(12),dateplus(19),300)
-        with net:                                   # le vendeur affiche 600, au-dessus de 500
+        with net:
             r=radar.scan(grant,pool.history,None,api,NOW,pool)
         self.assertEqual(r["offers"],[])
-        self.assertEqual([s for s,_ in mock.log],["round-trip"])
-        self.assertEqual(r["checked"],[("FEZ","MAD",dateplus(12),dateplus(19))])
-        self.assertEqual(r["stats"]["confirmation"]["anomalie_confirme"],0)
+        self.assertEqual([s for s,_ in mock.log],["cheapest-dates","round-trip","round-trip"])
+        self.assertEqual(len(r["checked"]),2)
 
     def test_france_seulement_si_le_maroc_depasse(self):
-        mock,grant,api,net=strict()
+        mock,grant,api,net=strict(adjust=None)      # calendrier à 500, vendeur à 600
         pool=radar.Signals(DAY,past(1000))
         pool.add("cache","FEZ","MAD",dateplus(12),dateplus(19),420)
         with net:
@@ -96,14 +120,13 @@ class Detection(unittest.TestCase):
         self.assertEqual([q["market"] for s,q in mock.log if s=="round-trip"],["MA","FR"])
         self.assertEqual((r["offers"][0]["market"],r["offers"][0]["mad"]),("FR",400))
 
-    def test_deux_allers_simples_si_signal_combine(self):
+    def test_prix_habituel_publie_sans_badge(self):
         mock,grant,api,net=strict()
-        pool=radar.Signals(DAY,past(1000))
-        pool.add("combine","FEZ","MAD",dateplus(12),dateplus(19),440)
+        pool=radar.Signals(DAY,past(500))           # 600 : au-dessus de l'habitude, sous le seuil de 700
+        pool.add("cache","FEZ","MAD",dateplus(12),dateplus(19),480)
         with net:
             r=radar.scan(grant,pool.history,FX,api,NOW,pool)
-        self.assertEqual((r["offers"][0]["mad"],len(r["offers"][0]["groups"])),(440,2))
-        self.assertEqual(sum(s=="one-way" for s,_ in mock.log),2)
+        self.assertEqual((r["offers"][0]["mad"],r["offers"][0]["deal"]),(600,False))
 
     def test_quota_respecte_et_liaisons_variees(self):
         h={}
@@ -121,18 +144,27 @@ class Detection(unittest.TestCase):
             self.assertLessEqual(len(mock.log),calls)
             axes=[v["o"]+v["d"] for v in r["offers"]]
             self.assertEqual(len(axes),len(set(axes)))
-            self.assertEqual(len(axes),calls//2)
+            self.assertEqual(len(axes),calls//3)
+            self.assertGreaterEqual(len({v["o"] for v in r["offers"]}),min(8,len(axes)))
 
     def test_offre_active_retiree_si_devenue_chere(self):
         mock,grant,api,net=strict()
-        pair=("FEZ","MAD",dateplus(12),dateplus(19))
-        pool=radar.Signals(DAY,{**past(500),**past(1000,key="RAK-MAD")})
+        pair=("FEZ","TUN",dateplus(12),dateplus(19))
+        def gone(service,r):
+            steady(service,r)
+            for it in r.get("itineraries",[]):
+                if it["outbound"]["segments"][0]["arrival_airport"]=="TUN":
+                    it["price"]["amount"]=1900
+        mock,grant,api,net=strict(adjust=gone)
+        pool=radar.Signals(DAY,past(1000,key="RAK-MAD"))
         pool.add("cache","RAK","MAD",dateplus(12),dateplus(19),600)
+        pool.add("cache","FEZ","TUN",dateplus(12),dateplus(19),300)
         grant.update(active=[list(pair)],prices={"_".join(pair):450})
         with net:
             r=radar.scan(grant,pool.history,None,api,NOW,pool)
         self.assertIn(pair,r["checked"])
         self.assertEqual([v["o"] for v in r["offers"]],["RAK"])
+        self.assertEqual([q["origin"] for s,q in mock.log if s=="cheapest-dates"],["RAK"])  # FEZ-TUN déjà suivi
 
     def test_releve_large(self):
         seen=[]

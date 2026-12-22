@@ -48,8 +48,11 @@ class Mock:
         self.log.append((service,q))
         if service=="cheapest-dates":
             a=datetime.fromisoformat(q["departure_date_range"]["start"]).date()
-            return {"dates":[dict(departure_date=str(a+timedelta(days=i)),return_date=str(a+timedelta(days=i+q["stay_days"])),
+            r={"dates":[dict(departure_date=str(a+timedelta(days=i)),return_date=str(a+timedelta(days=i+q["stay_days"])),
                           status="priced",price=dict(fare(500+i*10,"MAD"),status="unverified")) for i in range(31)]}
+            if self.adjust:
+                self.adjust(service,r)
+            return r
         if service in ("round-trip","one-way"):
             a,b=q["origin"],q["destination"]
             fr=q["market"]=="FR"
@@ -162,9 +165,10 @@ class Tests(unittest.TestCase):
         self.assertEqual(pool.updates()["CMN-IST"],[650,500,31])
     def test_different_returns(self):
         pool=radar.Signals(DAY,{})
-        for d in [15,19]:
-            pool.add("cache","CMN","IST",dateplus(12),dateplus(d),600)
-        self.assertEqual(len(pool.ranked()),2)
+        for d,mad in [(15,700),(19,600)]:
+            pool.add("cache","CMN","IST",dateplus(12),dateplus(d),mad)
+        self.assertEqual(len(pool.quotes),2)
+        self.assertEqual(pool.ranked(),[("CMN","IST",dateplus(12),dateplus(19))])
     def test_error_counts(self):
         api=radar.Budget(dict(calls=1,deadline=time.time()+90))
         with patch.dict(os.environ,{"IGNAV_API_KEY":"mock"}),patch.object(radar,"fetch",side_effect=radar.Failure("HTTP 500")) as call:
