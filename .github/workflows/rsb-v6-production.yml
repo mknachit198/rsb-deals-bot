@@ -1,5 +1,5 @@
 name: RSB V6 - Radar
-run-name: "RSB V6.0.3 · ${{ github.event_name == 'schedule' && 'production' || inputs.mode }}"
+run-name: "RSB V6.1.0 · ${{ github.event_name == 'schedule' && 'production' || inputs.mode }}"
 
 # Point d'entrée unique de la V6.
 #   tests      : tests hors ligne, aucun réseau
@@ -25,7 +25,9 @@ on:
         required: false
         default: ""
   schedule:
-    - cron: "17 3,9,15,21 * * *"
+    # Essais fréquents car GitHub en retarde ou en saute. Le robot ne dépense rien
+    # si le dernier relevé public a moins de 5 h 40.
+    - cron: "17,47 * * * *"
 
 permissions:
   contents: read
