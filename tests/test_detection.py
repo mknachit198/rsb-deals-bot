@@ -44,6 +44,8 @@ class Detection(unittest.TestCase):
         self.assertEqual((base["reference"],base["low30"],base["days"]),(1000,1000,20))
         self.assertTrue(prix.anomaly(base,850))
         self.assertFalse(prix.anomaly(base,860))
+        self.assertTrue(prix.anomaly(dict(base,low30=600),640))   # -36 %, même déjà vu à 600
+        self.assertFalse(prix.anomaly(dict(base,low30=600),700))
         h=past(1000)
         h["FEZ-MAD"][dateplus(-3)]=[2000,600,20]
         self.assertFalse(prix.evaluate(h,pair,800,DAY)["deal"])     # déjà vu à 600
@@ -152,7 +154,7 @@ class Detection(unittest.TestCase):
                                                 departure_at=dateplus(shift)+"T08:00:00")])
         with patch.object(radar,"fetch",side_effect=answer):
             pool=radar.gather(DAY,past(1000),FX)
-        self.assertEqual(len(seen),8*6+4)
+        self.assertEqual(len(seen),8*6+6)
         self.assertEqual(pool.quotes[("FEZ","MAD",dateplus(30),dateplus(35))],(200,"combine"))
         self.assertEqual(pool.updates()["FEZ-MAD"],[305,200,4])
         self.assertTrue(all("token" not in q for q in seen))
