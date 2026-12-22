@@ -40,12 +40,12 @@ foreach ($batch['offers'] as $i => $raw) {
 }
 $history_ok = true;
 try {
-    rsb6_require(count($batch['history']) <= 8);
+    rsb6_require(count($batch['history']) <= 500);
     foreach ($batch['history'] as $key => $row) {
         rsb6_require(preg_match('/^[A-Z]{3}-[A-Z]{3}$/D', $key) && is_array($row) && count($row) === 3);
         rsb6_int($row[0], 1, 1000000);
         rsb6_int($row[1], 1, $row[0]);
-        rsb6_int($row[2], 7, 100);
+        rsb6_int($row[2], 3, 400);
     }
 } catch (Throwable $e) {
     $history_ok = false;
