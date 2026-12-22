@@ -169,5 +169,34 @@ class Detection(unittest.TestCase):
         self.assertLessEqual(len(mock.log),12)
         self.assertTrue(r["checked"])
 
+    def planifie(self, age=None, event="schedule", **opts):
+        """Vrai main() : renvoie les points WordPress contactés."""
+        status=dict(protocol=6,live=True,ready=True,today=160,month=2000,receipts=True,wide_history=True)
+        status.update(opts)
+        offers=[] if age is None else [dict(observed=int(time.time()-age))]
+        env=dict(GITHUB_EVENT_NAME=event,RSB_CONFIRM="production",WP_URL="https://wp.example",RSB_REQUIRE_603="1")
+        with patch.dict(os.environ,env), \
+             patch.object(radar,"fetch_json",return_value=({"offers":offers},{})), \
+             patch.object(radar,"get_fx",return_value=None), \
+             patch.object(radar,"wordpress",side_effect=[status,radar.Failure("réservation demandée")]) as wp:
+            try:
+                radar.main("production")
+            except radar.Failure as e:
+                self.assertIn("réservation demandée",str(e))
+        return [c.args[0] for c in wp.call_args_list]
+
+    def test_passage_planifie_trop_proche_gratuit(self):
+        self.assertEqual(self.planifie(3600),["status"])
+        self.assertEqual(self.planifie(5*3600),["status"])
+        self.assertEqual(self.planifie(6*3600),["status","reserve"])
+        self.assertEqual(self.planifie(None),["status","reserve"])
+
+    def test_passage_planifie_quota_ou_lot(self):
+        self.assertEqual(self.planifie(None,today=2),["status"])
+        self.assertEqual(self.planifie(None,busy=True),["status"])
+
+    def test_lancement_manuel_non_bloque(self):
+        self.assertEqual(self.planifie(60,event="workflow_dispatch"),["status","reserve"])
+
 if __name__=="__main__":
     unittest.main()
