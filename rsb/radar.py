@@ -203,7 +203,7 @@ CACHE = "https://api.travelpayouts.com/aviasales/v3/prices_for_dates?"
 
 class Radar:
     """Relevé large du cache Travelpayouts, sans appel Ignav. Ne fournit jamais de prix publié."""
-    MONTHS, LIMIT, SECONDS, ERRORS = 6, 1100, 420, 40
+    MONTHS, LIMIT, SECONDS, ERRORS = 6, 1800, 600, 40
 
     def __init__(self, pool, rate):
         self.pool, self.rate = pool, rate
@@ -218,7 +218,7 @@ class Radar:
             if self.calls >= self.LIMIT or self.errors >= self.ERRORS or time.monotonic() > self.stop:
                 return []
             self.calls += 1
-            self.next = max(self.next, time.monotonic()) + .27
+            self.next = max(self.next, time.monotonic()) + .25
             wait = self.next - time.monotonic()
         time.sleep(max(0, wait))
         q = dict(departure_at=month, one_way=str(one_way).lower(), sorting="price", unique="false",
@@ -273,14 +273,15 @@ class Radar:
             months.append(f"{first.year+m//12:04}-{m%12+1:02}")
         with ThreadPoolExecutor(6) as workers:
             list(workers.map(self.read, [(o, None, m, False) for m in months for o in BASES]))
-            # Allers simples : liaisons déjà suivies, deux mois par passage à tour de rôle.
+            # « Vers partout » renvoie peu de prix par mois. Compléter liaison par liaison,
+            # deux mois par passage à tour de rôle : aller-retour, puis chaque aller simple.
             turn = int(self.pool.day.toordinal()*4 + datetime.now(timezone.utc).hour//6)
             pair = [months[(turn*2+i) % self.MONTHS] for i in range(2)]
             served = {route("CMN", d)[4:] for d in AEROPORTS}
             known = sorted((k for k, v in self.pool.history.items()
                             if len(v) >= 7 and k[:3] in BASES and k[4:] in served),
                            key=lambda k: min(v[1] for v in self.pool.history[k].values()))
-            tasks = [t for k in known for m in pair for t in ((k[:3], k[4:], m, True), (k[4:], k[:3], m, True))]
+            tasks = [t for k in known for m in pair for t in ((k[:3], k[4:], m, False), (k[:3], k[4:], m, True), (k[4:], k[:3], m, True))]
             list(workers.map(self.read, tasks))
         self.combine()
         if self.errors:

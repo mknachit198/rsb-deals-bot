@@ -271,8 +271,9 @@ def usual(hist, pair, day):
 
 
 def anomaly(base, mad):
-    """Au moins 15 % sous le plancher habituel et au plus bas sur 30 jours (2 % d'arrondi)."""
-    return bool(base["reference"] and mad <= .85*base["reference"] and mad <= 1.02*base["low30"])
+    """15 % sous le plancher habituel et au plus bas sur 30 jours (2 % d'arrondi), ou 35 % dessous."""
+    ref = base["reference"]
+    return bool(ref and (mad <= .65*ref or mad <= .85*ref and mad <= 1.02*base["low30"]))
 
 
 def ceiling(base, pair):
