@@ -478,6 +478,25 @@ def report_batch(batch, outcome, mode):
         raise Failure("Aucun tarif accepté dans ce lot. Consulter les erreurs et rejets avant un nouvel essai.")
 
 
+# GitHub retarde ou saute des passages planifiés. Le workflow essaie donc souvent, et le
+# robot ne cherche que si le dernier relevé public a au moins 5 h 40 (offres valables 8 h).
+INTERVALLE = 20400
+
+
+def too_soon(status):
+    """Passage planifié inutile : relevé récent, lot en cours ou quota du jour épuisé."""
+    if os.getenv("GITHUB_EVENT_NAME") != "schedule":
+        return ""
+    if status.get("busy"):
+        return "un lot est déjà en cours"
+    if min(status["today"], status["month"]) < 6:
+        return "quota Ignav épuisé pour cette période"
+    public, _ = fetch_json(wp_root()+"/wp-json/rsb/v6/vols", timeout=(10, 20), log=print, retries=2)
+    seen = [f["observed"] for f in public.get("offers", []) if type(f.get("observed")) is int]
+    age = time.time()-max(seen, default=0)
+    return f"dernier relevé il y a {age/3600:.1f} h" if age < INTERVALLE else ""
+
+
 def main(mode):
     if mode not in ("connexion", "diagnostic") + PAID:
         raise Failure("Mode non autorisé")
@@ -498,6 +517,11 @@ def main(mode):
     secret("IGNAV_API_KEY")
     if mode == "production" and not status["live"]:
         raise Failure("Activer la vitrine dans WordPress avant le mode production.")
+    reason = too_soon(status)
+    if reason:
+        print("Aucune recherche, aucun appel Ignav :", reason+".")
+        summary("## RSB V6\n\nAucune recherche, "+reason+".\n")
+        return
     if status.get("busy"):
         raise Failure("Un lot est encore réservé dans WordPress. Vérifier Outils → RSB V6.")
     if not status["ready"]:
